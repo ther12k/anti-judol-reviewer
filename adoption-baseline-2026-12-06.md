@@ -412,3 +412,28 @@ Rizky's decision (2026-12-06): (1) dashboard login via Gmail (Google OAuth 2.0),
   test/mcp.test.ts) and README/adoption-baseline/server/store/ui/
   queue/registry as staged+modified. The next push needs these staged
   too; push itself is still held for Rizky's security check.
+
+## Change record #4 — TDZ fix: source starts from a fresh checkout (2026-12-06 ~22:31 WIB)
+
+- Bug (found by the stress-test worker 2026-12-06): `src/server.ts:45` called
+  `ensureBootstrapKey(ctx, TEAM_ID)` before `const TEAM_ID` (line 49) — TDZ
+  `ReferenceError` when run from source with Bun. Live only worked because the
+  built bundle transpiles `const` to hoisted `var` (undefined, a no-op without
+  the bootstrap env). A fresh checkout could not start from source.
+- Fix (one coherent change, only `src/server.ts`): moved
+  `const TEAM_ID = "ther12k";` above the API-keys block, before the
+  `ensureBootstrapKey` call. No other file changed. No test deleted, skipped,
+  or relaxed.
+- Checks — local (exit codes): `bun test` → 44 pass / 0 fail, exit 0.
+  Start from source with temp DATA_DIR (`PORT=3199 DATA_DIR=/tmp/ajr-tdz`,
+  throwaway test token): `/` → 200, `/dashboard` → 200, log shows the
+  bootstrap line with no TDZ/ReferenceError, listening on :3199.
+  `bun build --target=bun src/server.ts` → exit 0, 0.54 MB.
+- Live redeploy HELD: the live sim is in active rehearsal use tonight
+  (submit ~23:00 WIB in the other chat) and the running bundle already works;
+  redeploy the fixed bundle after the submit. The repo push carries the fix
+  now so a fresh checkout is already correct.
+- Still open from the stress test (§8.2): latent intake collision — the claims
+  file is named from the dossier hash only, so two submissions with
+  byte-identical dossiers would overwrite each other's claims file. Not fixed
+  in this change.

@@ -40,12 +40,13 @@ if (!API_TOKEN) {
 }
 console.log(`[sim] API token (login / Bearer): ${API_TOKEN}`);
 
+const TEAM_ID = "ther12k";
+
 // API keys (auth upgrade 2026-12-06): env-seeded bootstrap key, if set.
 // Only whether one was seeded is logged — never the value.
 const BOOTSTRAP_SEEDED = ensureBootstrapKey(ctx, TEAM_ID);
 console.log(`[sim] API keys: bootstrap ${BOOTSTRAP_SEEDED ? "seeded" : "not set / already present"}; Google OAuth ${googleConfig() ? "configured" : "NOT configured (set GOOGLE_CLIENT_ID/SECRET — see docs/google-oauth-setup.md)"}`);
 
-const TEAM_ID = "ther12k";
 const FICTIONAL_SCORES: Record<string, number> = {
   "tim-fiksi-01": 132.4,
   "tim-fiksi-02": 121.0,
