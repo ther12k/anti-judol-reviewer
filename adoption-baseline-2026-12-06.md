@@ -1,0 +1,298 @@
+# Adoption baseline — dashboard UI swap (Arena "HackArena 2026", live data)
+
+Date: 2026-12-06 ~18:15 WIB. Scope: ONE coherent change only — replace the
+sim's dashboard pages with the Arena-chosen design wired to live data.
+No scoring, judge, queue, or store changes. Stack stays Bun + Elysia 2 +
+SQLite (adopt-project rule: keep the current stack, no migration).
+
+## As-is state (captured before any change; do not overwrite)
+
+- Tests: `bun test` in `~/workspace/imphnen-sim` → **15 pass, 0 fail, exit 0**
+  (bun 1.4.4). Command run 2026-12-06 ~18:14 WIB.
+- Not a git repository (`git status` → fatal: not a git repository). Revision
+  identity is the sha256 of the source files below.
+- Deployed URL: https://3000-agrd7dvj6auhaci2tzmh7xogfa.instabox.tech
+  (InstaBox dailystand-test, m_agrd7dvj6auhaci2tzmh7xogfa).
+  Live baseline check 2026-12-06 ~18:15 WIB: `GET /` → 200 (1.05 s),
+  `GET /dashboard` (no auth) → 200. Machine awake, no resume needed.
+- Current pages: dark navy theme (`#0f172a` background), server-rendered
+  HTML, Indonesian text. Routes: `/`, `/dashboard`, `/submit`,
+  `/leaderboard`, `/queue`, `/receipts`, `/submissions/:id`, `/rules`,
+  `/api/v1/*`. Operator token referred to by name only (sim token).
+- Live DB state at baseline: SUB-000001 (combined best) SCORED 6/6, the only
+  submission; ther12k 6 pts, rank #6 of 6 (5 fictional teams above).
+
+## Source-file hashes at baseline (sha256)
+
+- src/judge.ts   472aef02672353913557b0cbf5a91ff0c3ead34a84a54e9ea90de9554ce6adeb
+- src/pdf.ts     d8d3b073277e04c3f4f00a6a71cd21ed6f226bef68d5eb62dbbc57ac5e6d7f58
+- src/pdfgen.ts  f03d99e197e68a972a618fa3e2cc507324df1f014333c3588bead672c0c3d8cb
+- src/queue.ts   1b99fba58866bae2174db244fe566cd425b172d3378d5ea989b9a701b9be7f74
+- src/registry.ts 613024710995e6b415a67a7af6f5300b78ed52e8d901f73efba0d88cdf9ac5e3
+- src/scoring.ts 2fde75ff276eeebebb5e0a04c1f631374a224c1ddf622eb807c75fc15a033c62
+- src/server.ts  99196c50c6f83d3a9617490080ad66fb4b5aa4103f6751e9c825993be25cb7d7
+- src/store.ts   af78f8966c3214c6f3cbbb7b335f54b922fe7fa0bde654b8778f9b0c55fa59ce
+- test/scoring.test.ts a22d6ad7c9eeed7a97fe20e46b351e2f0de59cbabfe2330af46b4029deaefe33
+- package.json   97efd5d405b648ea6c2e62f02a54f7af514909e84b1a4d8d0bb476f5eef09307
+
+## Chosen design (Arena Option A, "HackArena 2026")
+
+- Preview: https://01a24ae3-f563-7ee2-9ec9-d9459dff2eea.arena.site/
+- Comparison: `~/workspace/goals/hackaton-anti-judol-imphnen/files/arena-compare-submit-dashboard-2026-12-06.md`
+  (GLM 5.4 pick A; Rizky confirmed). Follow-up polish (vote A + follow-up
+  sent, browser task running at time of writing) to be applied on top when
+  it lands: mobile stat-row collapse, dark-toggle verification, tabs
+  actually switching.
+- Extraction: the public link serves a wrapper iframe; the real app source
+  was fetched from `?embed=true` with browser headers
+  (`/tmp/arena-a/embed2.html`, 438,014 bytes, single-file React app;
+  inline module JS 290,785 bytes; compiled Tailwind CSS 144,958 bytes).
+  Design tokens extracted verbatim (see "Design tokens" below).
+
+## Why the Arena source is NOT shipped as-is (fallback decision)
+
+The source was extracted cleanly, but live-data wiring into it is not
+clean — the fallback from the brief applies (rebuild the layout by hand
+from the extracted source + rendered preview). Exact blockers:
+
+1. Mock data is hardcoded as minified top-level constants that do not map
+   to the sim's data model: `mt` (team ther12k, rank 14/48, fake members),
+   `dt` (12 fake problems A–L), `Ug` (fake leaderboard teams with
+   hardcoded score arrays), mock `subs` array. The sim's data is claims,
+   receipts, queue jobs, and a SQLite leaderboard.
+2. The submit flow is mock React local state with no network. The sim's
+   real submit is a multipart upload returning 202 + queue position, with
+   async judging. Bolting that into 290 KB of minified React cannot be
+   verified without a browser render, and no browser is available here
+   (headless rendering already failed per the comparison notes).
+3. Patching minified variable references is unverifiable surgery; shipping
+   it would risk mock numbers leaking onto the dashboard.
+
+So: the layout is rebuilt by hand in the sim's server-rendered pages,
+reusing the Arena design tokens verbatim and the same component structure
+(top nav, hero card, stat cards, tabs, tables), with every number coming
+from the live sim DB/APIs. No mock numbers anywhere.
+
+## Design tokens (verbatim from the Arena source)
+
+Light `:root`: `--canvas:#fff; --panel:#fff; --panel-2:#f6f6f7;
+--line:#e2e2e3; --line-strong:#c2c2c4; --ink:#1b1b1f; --ink-2:#3c3c43;
+--ink-muted:#62626a; --ink-faint:#74747c; --accent:#f06292;
+--accent-strong:#a3215a; --accent-soft:#f9d5e5; --accent-fg:#fff;
+--solid:#1b1b1f; --solid-fg:#fff; --glow:#f0629221;
+--sh-card:0 1px 2px #1b1b1f0a,0 1px 0 #1b1b1f05`
+
+Dark `.dark`: `--canvas:#0a0a0a; --panel:#131313; --panel-2:#1c1c1c;
+--line:#262626; --line-strong:#3d3d3d; --ink:#f5f5f5; --ink-2:#d4d4d4;
+--ink-muted:#a1a1a1; --ink-faint:#8c8c8c; --accent:#f5f5f5;
+--accent-strong:#f5f5f5; --accent-soft:#242424; --accent-fg:#0a0a0a;
+--solid:#f5f5f5; --solid-fg:#0a0a0a; --glow:#ffffff0e` (dark = black/grey
+only, no green, no pink — per Rizky's rule).
+
+`.hero-glow{background:radial-gradient(70% 90% at 88% 0%,var(--glow),transparent 70%)}`
+Font: Inter. Theme key: `ha26-theme` in localStorage, `.dark` on `<html>`.
+
+## Live-data mapping (every number from the sim DB — no mock)
+
+- Points counted = `teamTotal(ctx, "ther12k")` (sum of final_points).
+- "X of N claims counted" + progress segments = team's claims across all
+  submissions; pink = DIHITUNG, dark grey = DITAHAN, light grey = other
+  (TIDAK VALID / TIDAK DIHITUNG / pending). X = DIHITUNG claim count.
+- "Nth place holds P points. You need D more" = the leaderboard team
+  directly above ther12k (real row) and the point gap; if ther12k leads,
+  the line says so.
+- Gap timer = `gapWaitSeconds(ctx, "ther12k")`, ticking client-side from
+  the server-rendered remaining seconds; ring shows remaining/300 s.
+- Stat cards: Rank #N of M (real leaderboard), DIHITUNG = DIHITUNG claim
+  count, DITAHAN = DITAHAN claim count (+ how many have a judge reply =
+  non-empty verdict_reason), In testing = submissions in non-final status
+  (+ latest active receipt id).
+- Tabs (Overview / Submissions / Queue / Leaderboard) switch content on
+  /dashboard; the standalone routes (/queue, /leaderboard, /receipts,
+  /submissions/:id, /submit, /rules, /) keep working in the same shell.
+
+## Change record (append-only; corrections are new entries)
+
+- 2026-12-06 ~18:15 WIB — baseline captured above. No code changed yet.
+- 2026-12-06 ~18:25 WIB — CHANGE DONE: dashboard UI swap, Arena
+  "HackArena 2026" wired to live data.
+  - Files changed: `src/ui.ts` (new — Arena shell, tokens verbatim, tab +
+    theme + gap-countdown JS) and `src/server.ts` (page rendering only:
+    `page()` now delegates to the Arena shell; all page bodies reskinned;
+    all routes, API handlers, auth, queue intake, judging and scoring
+    untouched). No changes to scoring/judge/queue/store/registry/pdf/tests.
+  - Tests: `bun test` 15/15 pass, exit 0, before and after the change.
+    No test added, deleted, skipped, or relaxed.
+  - Build: `bun build --target=bun src/server.ts` exit 0, 0.53 MB,
+    sha256 540f873a606050897de538bd2e654cbadb9921d0efe0d0fcc1ba9fd32bfa679f.
+  - Local verification (port 3100, existing local DB): all pages 200;
+    login 303; dashboard shows live data — bignum 7 after the worker
+    processed a stale queued job (see note below), 7/7 claims counted,
+    7 pink segments, gap timer with real receipt Q-000003, rank #6 of 6;
+    API teams/me score 7 rank 6 subs 2 gap ticking down; submit form
+    fields intact; zero mock-data leaks (no #202, no rank #14, no fake
+    teams/members). Dark-toggle markup + mobile 2-col media query present.
+  - NOTE (local DB only, not a code change): starting the local server
+    ran the pre-existing worker, which processed stale queued job Q-000003
+    (example.com, chained from the earlier pipeline smoke test) →
+    SUB-000002 SCORED 1 pt. Local DB is now 7 pts / 2 submissions. This
+    is stock worker behaviour on server start, not caused by this change.
+    Live DB unaffected (6 pts / 1 submission).
+  - Deploy: transfer script quirk hit — remote `bundle.b64` was appended
+    to, not truncated, so the first transfer decoded to old+new bundle
+    (duplicate declarations). Fixed by `rm bundle.b64` on the machine and
+    re-transferring; remote sha256 then matched local exactly
+    (540f873a…). The script's final parse check fails on plain `bun build`
+    (browser target cannot import `bun:sqlite`) — known quirk; verified
+    remotely with `bun build --target=bun` → BUN_TARGET_OK. Server
+    restarted by PID (old 185449 → new 191735), live `/` → 200.
+  - Live verification (deployed URL): login 303; /dashboard 200 — bignum
+    6, "6 of 6 claims counted", 6 pink segments, "Ready to submit"
+    (gap 0), all 4 tab panels, theme toggle, stat grid; API teams/me
+    score 6 rank 6 subs 1 gap 0; /submit, /leaderboard, /queue, /rules,
+    /receipts, /submissions/SUB-000001 all 200 with claims + score trace;
+    zero mock-data leaks.
+  - NOT browser-verified (no browser available to this worker):
+    clicking the dark toggle, switching tabs, the gap countdown ticking,
+    and the rendered mobile layout. Markup + JS for all four are present
+    and were code-checked; a live-browser check is still open.
+  - OPEN: the polished follow-up version of Arena Option A (mobile
+    stat-row collapse, dark-toggle verification, tabs switching) had not
+    landed when this change finished. The mobile 2×2 stat grid and the
+    tab/dark-toggle code are already in this build per the follow-up
+    direction doc; apply the follow-up's exact preview changes on top
+    when its link arrives.
+
+## Baseline #2 — polished follow-up Option B on top (2026-12-06 ~18:45 WIB)
+
+One coherent change only: replace the first-round A stat tiles with the
+polished follow-up Option B (compact 2×2 grid, tighter/shorter tiles),
+plus GLM 5.4's pink-accent stat values and Rizky's padding fixes (steps
+padding, tab bar too narrow). No scoring, judge, queue, or store changes.
+No new Arena rounds — Rizky: implement directly.
+
+- Tests: `bun test` in `~/workspace/imphnen-sim` → **15 pass, 0 fail,
+  exit 0** (bun 1.4.4). Run 2026-12-06 ~18:42 WIB.
+- Live baseline check ~18:42 WIB: `GET /` → 200 (1.45 s),
+  `GET /dashboard` → 200 (1.10 s). Machine awake, no resume needed.
+  API `teams/me`: score 6, rank 6, subs 1, gap 0.
+- Source-file hashes at baseline #2 (sha256):
+  - src/server.ts 9a0367bceeae616292de748218d5035a78eef87ca65117f60d0c4f9c4f26597d
+  - src/ui.ts 8fe93dde21ab82751577a45a8f28b7e79ed2acb684afa1d37b0cb1005ff4d1a6
+  - all other src/*.ts, test/*.ts, package.json unchanged from baseline #1.
+- Live build at baseline #2: first-round A (bundle sha256
+  540f873a606050897de538bd2e654cbadb9921d0efe0d0fcc1ba9fd32bfa679f),
+  deployed ~18:25 WIB.
+- Target design: polished follow-up Option B —
+  https://01a24b19-2936-75ee-b18f-d7d481141935.arena.site/
+  (comparison file updated with the round + GLM pick + Rizky's notes).
+  Extraction: `?embed=true` with Referer header
+  (`/tmp/arena-b/embed2.html`, 438,001 bytes; the first curl without
+  Referer got a 302 to `/` and an empty body — Referer is required).
+  Tokens identical to A. Diff A→B is surgical: stat card `p-4 sm:p-5`
+  → `p-3 sm:p-5`, label `text-sm` → `text-xs sm:text-sm`, value
+  `text-[32px]` → `mt-1 text-[27px] sm:text-[32px]`, sub `mt-2 text-xs`
+  → `mt-1 text-[11px] leading-snug sm:mt-2 sm:text-xs`, grid gap
+  `gap-3` → `gap-2 sm:gap-3`, aside `order-first` → `order-2`
+  (no aside exists in the sim's single-column rebuild — N/A), and the
+  Cloudflare beacon script removed (never shipped anyway). No changes
+  to the steps/tab sections in B — those are Rizky's new fixes.
+- OPEN QUESTION (from a garbled voice note, recorded not resolved):
+  Rizky said "padding di step-step" and "tab-nya terlalu sempit".
+  The tab bar is unambiguous (widen tab padding). "Steps" has no
+  single matching element in the sim: the closest step-like areas are
+  the hero gap strip, the Timeline list, and the score-trace `<pre>`
+  ("Jejak skor (per langkah)"). This change widens padding on all
+  three (gap strip 14px→18px, timeline items 5px→9px, trace `<pre>`
+  14px→18px) and records the interpretation here; if Rizky meant a
+  different element, he can point at it and it gets one more pass.
+
+## Change record #2 — polished Option B on top (2026-12-06 ~18:45–18:55 WIB)
+
+- Files changed: `src/ui.ts` ONLY (CSS + header comment). No changes
+  to server.ts, scoring, judge, queue, store, registry, pdf, tests.
+  Verified by sha256 after the change: every other file matches
+  baseline #2 exactly; ui.ts
+  fbfb3822bf9a56073f41808f06994fc8d478e1f153519a71abc489e772f6fbc8.
+- What changed in ui.ts (all inside the CSS template literal):
+  - Stat tiles → Option B: padding 18px 20px → 12px 14px mobile /
+    20px ≥640px; label 14px → 12px mobile / 14px ≥640px; value 38px
+    → 27px mobile / 32px ≥640px, margin-top 8px → 4px mobile /
+    8px ≥640px; sub 13px → 11px (line-height 1.35) mobile /
+    12px ≥640px, margin-top 8px ≥640px; grid gap 14px → 8px mobile /
+    12px ≥640px.
+  - GLM 5.4 note: `.stat-value` now `color:var(--accent)` — pink
+    #f06292 in light mode, neutral white in dark mode (token already
+    does this; no pink in dark, per Rizky's rule).
+  - Rizky's padding notes: `.tab` 9px 14px → 11px 18px mobile /
+    12px 20px ≥640px, `.tabs` gap 4px → 6px; `.gap-strip` 14px 18px
+    → 18px 20px, gap 16px → 18px; `.timeline-item` 5px 0 → 9px 0;
+    score-trace `pre` 14px → 18px.
+  - Tokens unchanged (identical in A and B). No mock data touched.
+- Tests: `bun test` 15/15 pass, exit 0, before and after the change.
+  No test added, deleted, skipped, or relaxed.
+- Build: `bun build --target=bun src/server.ts` exit 0, 0.53 MB,
+  sha256 ace4198a2056974ab6e182a28894bbe72ae4b9c4b7b180ff607754587aac93c2.
+- Local verification (port 3100, existing local DB — 7 pts / 2 subs
+  from baseline #1, no queued jobs pending, no new worker processing):
+  login 303; all pages 200 (/, /dashboard, /submit, /leaderboard,
+  /queue, /rules, /receipts, /submissions/SUB-000001, /submissions/
+  SUB-000002); API teams/me score 7 rank 6 subs 2 gap 0; dashboard
+  bignum 7, "7 of 7 claims counted", 7 pink segments, stat values
+  #6 / 7 / 0 / 0, 4 tab panels + 4 tab links, theme toggle, gap
+  strip, "Ready to submit"; submit form fields intact
+  (claims.json, dossier.pdf, combined); all new CSS rules present in
+  served HTML, old values absent (no 38px stat, no 9px 14px tab);
+  zero mock-data leaks (no 14/48, rank #14, #202, fake problem
+  names, model names). The "4 tab panels" check first read FAIL
+  because the probe string also matched the JS; re-counted by panel
+  class — all 4 present.
+- Deploy: same URL. Transfer quirk hit again as documented — remote
+  `bundle.b64` removed first (`rm -f`), then transfer (79 chunks,
+  705,280 chars); remote sha256 matched local exactly (ace4198a…).
+  The script's final parse check failed as documented (plain `bun
+  build` browser target cannot import `bun:sqlite`) — verified
+  remotely with `bun build --target=bun` → BUN_TARGET_OK.
+  Server restarted by PID (old 191735 → new 198178); localhost:3000
+  / → 200. (Note: `cat server.log` in the start command failed —
+  the foreground shell's cwd was not the app dir; the server itself
+  started fine and the log lives in the app dir. Not a defect.)
+- Live verification (deployed URL): login 303; /dashboard 200 —
+  bignum 6, "6 of 6 claims counted", 6 pink segments, stat values
+  #6 / 6 / 0 / 0, "Ready to submit" (gap 0), all 4 tab panels,
+  theme toggle; /submit, /leaderboard, /queue, /rules, /receipts,
+  /submissions/SUB-000001 all 200; API teams/me score 6 rank 6
+  subs 1 gap 0 — matches the live DB (SUB-000001 only); submission
+  detail shows the score trace ("Jejak skor (per langkah)"); zero
+  mock-data leaks; old CSS values absent.
+- NOT browser-verified (no browser available to this worker):
+  clicking the dark toggle, switching tabs, the gap countdown
+  ticking, and the rendered mobile layout / actual visual padding.
+  Markup + CSS for all of them are present and were code-checked
+  against the served HTML; a live-browser visual check is still
+  open — worth one look on a phone, since Rizky's notes were about
+  how it looks on mobile.
+- OPEN: the "steps" interpretation (see baseline #2 open question)
+  — if Rizky meant a different element than gap strip / timeline /
+  score trace, one more targeted padding pass is needed.
+
+## Baseline #3 — auth upgrade: Gmail login + API keys + MCP server (2026-12-06 ~20:30 WIB)
+
+Rizky's decision (2026-12-06): (1) dashboard login via Gmail (Google OAuth 2.0), preferred over the operator token; (2) API-key auth for /api/v1 so apps/other clients can consume the API; (3) build an MCP server for AJR too. One repo, several services.
+
+- Tests: `bun test` in `~/workspace/imphnen-sim` → **15 pass, 0 fail, exit 0** (bun 1.4.4). Run 2026-12-06 ~20:30 WIB.
+- Live baseline check ~20:30 WIB: `GET /` → 200, `GET /dashboard` → 200. API `teams/me`: **score 13, rank 6, subs 2, gap 108** — NOTE: live DB moved since baseline #2 (was 6 pts / 1 sub); a second submission scored live and a gap is ticking. Recorded as-is; not caused by this change.
+- Source-file hashes at baseline #3 (sha256) — identical to baseline #2 for all files:
+  - src/server.ts 9a0367bceeae616292de748218d5035a78eef87ca65117f60d0c4f9c4f26597d
+  - src/ui.ts fbfb3822bf9a56073f41808f06994fc8d478e1f153519a71abc489e772f6fbc8
+  - src/store.ts af78f8966c3214c6f3cbbb7b335f54b922fe7fa0bde654b8778f9b0c55fa59ce
+  - src/judge.ts 472aef02672353913557b0cbf5a91ff0c3ead34a84a54e9ea90de9554ce6adeb
+  - src/pdf.ts d8d3b073277e04c3f4f00a6a71cd21ed6f226bef68d5eb62dbbc57ac5e6d7f58
+  - src/pdfgen.ts f03d99e197e68a972a618fa3e2cc507324df1f014333c3588bead672c0c3d8cb
+  - src/queue.ts 1b99fba58866bae2174db244fe566cd425b172d3378d5ea989b9a701b9be7f74
+  - src/registry.ts 613024710995e6b415a67a7af6f5300b78ed52e8d901f73efba0d88cdf9ac5e3
+  - src/scoring.ts 2fde75ff276eeebebb5e0a04c1f631374a224c1ddf622eb807c75fc15a033c62
+  - test/scoring.test.ts a22d6ad7c9eeed7a97fe20e46b351e2f0de59cbabfe2330af46b4029deaefe33
+  - package.json 97efd5d405b648ea6c2e62f02a54f7af514909e84b1a4d8d0bb476f5eef09307
+- Live build at baseline #3: polished Option B (bundle sha256 ace4198a2056974ab6e182a28894bbe72ae4b9c4b7b180ff607754587aac93c2), deployed ~18:55 WIB.
+- Transfer script note: `/tmp/transfer-sim.py` is gone (ephemeral /tmp). This change recreates the transfer as a durable repo script `scripts/transfer.py` using the same chunked-base64 method (rm remote bundle.b64 first, verify remote sha256, verify remotely with `bun build --target=bun`).
