@@ -42,7 +42,7 @@ Built 2026-12-06 (Phase 1 + Phase 2 of the design doc in
   re-transfer with `scripts/transfer.py` (`python3 scripts/transfer.py --bundle /tmp/sim-bundle.mjs --remote sim-bundle.mjs`;
   chunked base64, removes the remote `.b64` first, verifies remote sha256
   and `bun build --target=bun`), restart on the machine
-  (`pkill -f sim-bundle.mjs; nohup env PORT=3000 SIM_API_TOKEN=sim-rehearsal-20261206 bun run sim-bundle.mjs > server.log 2>&1 &`).
+  (`pkill -f sim-bundle.mjs; nohup env PORT=3000 SIM_API_TOKEN=$SIM_API_TOKEN bun run sim-bundle.mjs > server.log 2>&1 &`) — token dari env, jangan tulis nilainya di sini.
   Note: the transfer script's remote parse check runs plain `bun build` (browser
   target) and fails on the `bun:sqlite` import — the bundle is still valid; verify
   remotely with `bun build --target=bun ./sim-bundle.mjs --outfile=/dev/null` instead.
