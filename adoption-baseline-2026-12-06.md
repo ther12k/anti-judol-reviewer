@@ -296,3 +296,119 @@ Rizky's decision (2026-12-06): (1) dashboard login via Gmail (Google OAuth 2.0),
   - package.json 97efd5d405b648ea6c2e62f02a54f7af514909e84b1a4d8d0bb476f5eef09307
 - Live build at baseline #3: polished Option B (bundle sha256 ace4198a2056974ab6e182a28894bbe72ae4b9c4b7b180ff607754587aac93c2), deployed ~18:55 WIB.
 - Transfer script note: `/tmp/transfer-sim.py` is gone (ephemeral /tmp). This change recreates the transfer as a durable repo script `scripts/transfer.py` using the same chunked-base64 method (rm remote bundle.b64 first, verify remote sha256, verify remotely with `bun build --target=bun`).
+
+## Change record #3 — auth upgrade deployed (2026-12-06 ~20:30–20:47 WIB)
+
+- Files changed (sha256 after the change):
+  - src/auth.ts (NEW) 77f2777ab6d6f77557b7fc8f6900f7866a4ec15b2f0424d03834de7199273ead
+  - src/mcp.ts (NEW) d200f670f440fa31088ce0e51f547a57a762ff028859b5c7962f236acff17f14
+  - src/server.ts 5253d39a52fee6f071e45bbfffea0188d16bd81f79ec5d39e071e60b7837c410
+  - src/store.ts 782aee46ecc9ecf404aed73fc6d4de404ccb678f2b52c1411db146d25697c768
+  - test/auth.test.ts (NEW) a42a13baebb34289df4f7bc68cd4c0e6d3f66da6ee1cbb4b62dad20331733c19
+  - test/mcp.test.ts (NEW) 0e91908e72ec3b6ee3e324fa8ce21b2fc98b7b5ef2784c821b677ffbec2ffd3b
+  - docs/google-oauth-setup.md (NEW) 109a8cb4b007e2299dc3d1ae1dba5b00c01c01ac543da4c1dee99b621dd5aad5
+  - scripts/transfer.py (NEW) 80cbcd488b62bbdc5366136c5086bfd898e59e0b8dbf3b646a08cc30b0938dc8
+  - README.md fe8134d8a9b6da3614e933ef1599a50061cdf1fa8a8c0e7c94b4240b83c55e16
+  - Unchanged from baseline #3: src/ui.ts fbfb3822…, src/scoring.ts 2fde75ff…,
+    src/judge.ts 472aef02…, src/pdf.ts d8d3b073…, src/pdfgen.ts f03d99e1…,
+    test/scoring.test.ts a22d6ad7…, package.json 97efd5d4….
+- What changed:
+  - store.ts: new tables `ajr_api_keys` (hashed keys), `users` (Google
+    OAuth), `sessions`; `PRAGMA busy_timeout = 5000` (two processes share
+    one SQLite file — without it the MCP startup hit SQLITE_BUSY).
+  - auth.ts (new): API keys (`ajr_` + 32 hex, SHA-256 stored, plaintext
+    shown once, scopes read/submit, revocation, expiry, last-used
+    tracking, env-seeded bootstrap via `AJR_BOOTSTRAP_API_KEY`);
+    sessions (30-day cookie `ajr_session`); Google OAuth helpers
+    (auth URL, code exchange, userinfo, allowlist via
+    `GOOGLE_ALLOWED_EMAILS`; client ID/secret from env only).
+  - server.ts: scope-aware auth (operator token > API key > Gmail
+    session; operator token keeps working); read-scope keys GET-only
+    (403 on writes); admin endpoints `POST/GET /api/v1/admin/api-keys`
+    + `POST /api/v1/admin/api-keys/:id/revoke` (operator only); OAuth
+    routes `/auth/google`, `/auth/google/callback`, `/auth/logout`;
+    dashboard login page offers "Masuk dengan Gmail" + operator token
+    form; dashboard shows session email + logout for Gmail logins.
+  - mcp.ts (new, standalone service, port 3001): Streamable HTTP
+    `POST /mcp`, JSON-RPC 2.0, Bearer API key or operator token; 6 tools
+    — `ajr_status`, `ajr_leaderboard`, `ajr_submission`,
+    `ajr_queue_status`, `ajr_receipts`, `ajr_submit_report` (submit
+    scope). Shares the same SQLite file, does NOT start the queue worker.
+  - README.md: auth-upgrade section (Gmail login, API keys, MCP server,
+    both bundles/ports) + `scripts/transfer.py` replaces the lost
+    `/tmp/transfer-sim.py` in the rebuild instructions.
+- Tests: `bun test` → **44 pass, 0 fail, exit 0** (was 15/15; +29 new
+  auth/MCP tests in test/auth.test.ts + test/mcp.test.ts). No test added,
+  deleted, skipped, or relaxed beyond the new files. One bug fixed
+  during the work: `verifyApiKey` returned the row fetched before the
+  `last_used_at` update, so the returned meta had null last_used_at.
+- Builds: `bun build --target=bun src/server.ts` exit 0, 0.54 MB,
+  sha256 d563e8d67a9dcd72b370d8971ac64f7114f821dbf00beacf3223f4a035693f2b;
+  `bun build --target=bun src/mcp.ts` exit 0, 0.44 MB, sha256
+  4c71562e1fd1eefe5dc2720ee4df36cb9c1d0ca8adb9a1909e5e3d3078db7570.
+- Local verification (temp DB, ports 3100/3101, test token) — all green:
+  main `/` 200, dashboard shows Gmail button, `/auth/google`
+  unconfigured renders setup page (200), no-auth API → 401, operator →
+  200; admin create key → 201 with `ajr_` prefix; key GET → 200; read
+  key POST → 403; revoke → 200 then key → 401; MCP `/` service info,
+  no-auth initialize → 401, tools/list with key → 6 tools, ajr_status →
+  score 0 rank 6; MCP submit end-to-end: ajr_submit_report → Q-000001
+  QUEUED → main worker processed → DONE → SUB-000001 SCORED 1 pt.
+- Deploy (same URL): both bundles transferred with `scripts/transfer.py`
+  (sim 89 chunks, mcp 73 chunks; remote sha256 matched local exactly,
+  BUN_TARGET_OK both). Bootstrap API key file created on the machine
+  (`.bootstrap-key`, mode 600, generated on-machine, value never
+  printed); server log confirms "bootstrap seeded". Operator token was
+  taken from the previous server log on the machine (never printed or
+  copied out) so the same token keeps working. Servers restarted by PID
+  (old sim 209052 → new 211698; MCP new 211699); localhost :3000 → 200,
+  :3001 → 200. MCP port published: https://3001-agrd7dvj6auhaci2tzmh7xogfa.instabox.tech.
+- Live verification (deployed URLs, ~20:47 WIB) — all green: `/` → 200;
+  dashboard shows "Masuk dengan Gmail"; `/auth/google` shows the setup
+  page (OAuth not configured — expected, blocked on Rizky, see below);
+  admin create key → 201; teams/me with key → **score 22, rank 6,
+  subs 4, gap 0**; read key POST → 403; MCP `/` service info (6 tools);
+  no-auth initialize → 401; tools/list with key → 6 tools; ajr_status
+  → score 22 rank 6 subs 4 (matches the main server — same DB).
+  Temp verification keys revoked (200); revoked key GET → 401.
+  NOTE: live DB moved again since baseline #3 (was 13 pts / 2 subs,
+  gap 108; now 22 pts / 4 subs, gap 0) — two more submissions scored
+  live. Not caused by the auth work (this change submitted nothing
+  live); recorded as-is.
+- BLOCKED on Rizky (live Gmail login): the OAuth client does not exist
+  yet — nobody can create it except Rizky in Google Cloud Console.
+  Exact steps in `docs/google-oauth-setup.md` (create project, consent
+  screen, test users, OAuth client ID web app, authorized redirect URI
+  = InstaBox URL + `/auth/google/callback`, put the values on the
+  machine, restart). Until then the Gmail button renders the setup
+  page and the operator token + API keys are the working logins.
+- NOTE — two working-tree changes made at ~20:43 WIB, AFTER the
+  deployed bundles were built (~20:35 WIB), were NOT in the live build
+  at deploy time: src/registry.ts (GAP_SECONDS 300 → env
+  `SIM_GAP_SECONDS`, default 5s for rehearsal) and src/queue.ts
+  (preflightChecks gains `existingSubmissionId` so an update no longer
+  rejects itself; bug found by scenario tests 2026-12-06). CORRECTION
+  (~20:50 WIB): those two changes WERE deployed in parallel by the
+  parent agent at ~20:43 WIB — the live sim bundle is now
+  d2878ff85bd8ab4fe6c611894afb00ab8e28e959b28984509134e13d7a93f519
+  (rebuilt from the working tree, sim restarted PID 211794 at 20:43:58
+  WIB), and the auth code is in that build (server log shows the new
+  "API keys:" line). The MCP bundle on disk is unchanged (4c71562e…).
+  Side effect of that parallel restart: the MCP process was stopped
+  and not restarted — the MCP public URL returned "nothing listening"
+  at ~20:48 WIB. Restarted by this worker at ~20:50 WIB (new PID
+  211974, :3001 → 200, operator token taken from the server log
+  on-machine, never printed). Live re-verification after the restart
+  (~20:51 WIB): sim `/` → 200, dashboard Gmail button present,
+  create key → 201, teams/me → score 30 rank 6 subs 4 gap 0, MCP
+  service info (6 tools), ajr_status → score 30 rank 6 subs 4,
+  temp key revoked (200) → 401. NOTE: live score moved 22 → 30
+  between the 20:47 and 20:51 checks with subs still 4 — not caused
+  by this change (this change submitted nothing live); recorded as-is.
+- NOTE — git: the local repo still has no commits (the 20:39 WIB push
+  went via the snapshot API, commit ee113c77 on GitHub, not a local git
+  commit). Local `git status` shows the auth files as untracked
+  (docs/, scripts/, src/auth.ts, src/mcp.ts, test/auth.test.ts,
+  test/mcp.test.ts) and README/adoption-baseline/server/store/ui/
+  queue/registry as staged+modified. The next push needs these staged
+  too; push itself is still held for Rizky's security check.

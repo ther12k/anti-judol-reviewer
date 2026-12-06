@@ -89,7 +89,7 @@ Built 2026-12-06 (Phase 1 + Phase 2 of the design doc in
   `combined=1` for merged packages) returns **202 Accepted + receipt + queue position + ETA** immediately;
   judging/scoring runs async from the queue. No 503 on submit, ever.
 - Lifecycle: QUEUED → pre-flight → SUBMITTED (acceptance, gap starts) → JUDGING → SCORED;
-  pre-flight failure never spends the gap (15 seconds; configurable via env SIM_GAP_SECONDS, real portal: 300s).
+  pre-flight failure never spends the gap (5 seconds; configurable via env SIM_GAP_SECONDS, real portal: 300s).
 - Deterministic judge (visible-beats-asserted, page-mismatch, JURI → DITAHAN, SEMI KLASTER_DOSSIER/LEGAL_INCONSISTENT → DITAHAN).
 - Evidence pipeline: `POST /api/v1/evidence-jobs` (verify → generate → chain into submit queue).
 - Pages: `/` landing, `/dashboard`, `/submit`, `/leaderboard` (pinned own row), `/queue`, `/receipts`,

@@ -11974,6 +11974,7 @@ import { Database } from "bun:sqlite";
 import { randomUUID } from "crypto";
 function openStore(dataDir) {
   const db = new Database(`${dataDir}/sim.db`, { create: true });
+  db.exec("PRAGMA busy_timeout = 5000;");
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec(`
     CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
@@ -12606,7 +12607,7 @@ var SUBMISSION_FULL_UNTIL = 60;
 var CONFIRMATION_RATE = 0.1;
 var CONFIRMATION_CAP = 5;
 var FALSE_FINDING_PENALTY = 2;
-var GAP_SECONDS = parseInt(process.env.SIM_GAP_SECONDS ?? "15", 10);
+var GAP_SECONDS = parseInt(process.env.SIM_GAP_SECONDS ?? "5", 10);
 var FRESHNESS_HOURS = 24;
 var MAX_CLAIMS = 40;
 var MAX_CLAIMS_BYTES = 64 * 1024;
@@ -13079,7 +13080,7 @@ function validatePackage(pkg, combined) {
   const nominalPoints = claims?.claims?.reduce((s, c) => s + (REGISTRY[c.item_code]?.points ?? 0), 0) ?? 0;
   return { ok: errors.length === 0, errors, warnings, claims, dossierPages, dossierPageCount, nominalPoints };
 }
-function preflightChecks(ctx, claims, dossierPages, teamId) {
+function preflightChecks(ctx, claims, dossierPages, teamId, existingSubmissionId) {
   const errors = [];
   const warnings = [];
   const strict = getSetting(ctx, "strict_preflight", "true") === "true";
@@ -13108,7 +13109,7 @@ function preflightChecks(ctx, claims, dossierPages, teamId) {
     warnings.push(`Grup info dasar sudah ${basicSum} poin (cap 8) \u2014 item bernilai rendah bisa menggeser item bernilai tinggi.`);
   }
   const existing = ctx.db.query("SELECT id FROM submissions WHERE team_id = ? AND seed_domain = ? AND status NOT IN ('PREFLIGHT_FAILED', 'DRAFT')").get(teamId, claims.seed_domain);
-  if (existing) {
+  if (existing && existing.id !== existingSubmissionId) {
     errors.push(`Seed ${claims.seed_domain} sudah disubmit sebagai ${existing.id} \u2014 kirim sebagai update, bukan submisi baru.`);
   }
   return { ok: errors.length === 0, errors, warnings };
@@ -13182,7 +13183,7 @@ async function processSubmitJob(ctx, job) {
       return;
     }
     const claims = validation.claims;
-    const pre = preflightChecks(ctx, claims, validation.dossierPages, teamId);
+    const pre = preflightChecks(ctx, claims, validation.dossierPages, teamId, payload.existingSubmissionId);
     if (!pre.ok) {
       setStatus("FAILED");
       ctx.db.query("UPDATE queue_jobs SET error_json = ? WHERE id = ?").run(JSON.stringify({ errors: pre.errors, warnings: pre.warnings }), String(job.id));

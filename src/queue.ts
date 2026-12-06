@@ -156,6 +156,7 @@ export function preflightChecks(
   claims: ClaimsDoc,
   dossierPages: string[],
   teamId: string,
+  existingSubmissionId?: string | null,
 ): { ok: boolean; errors: string[]; warnings: string[] } {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -192,10 +193,12 @@ export function preflightChecks(
     warnings.push(`Grup info dasar sudah ${basicSum} poin (cap 8) — item bernilai rendah bisa menggeser item bernilai tinggi.`);
   }
   // Seed already submitted by the same team -> route to update, not a new submission.
+  // An update passes its own submission id, which is excluded — otherwise every
+  // update would reject itself (bug found by scenario tests 2026-12-06).
   const existing = ctx.db
     .query("SELECT id FROM submissions WHERE team_id = ? AND seed_domain = ? AND status NOT IN ('PREFLIGHT_FAILED', 'DRAFT')")
     .get(teamId, claims.seed_domain) as { id: string } | null;
-  if (existing) {
+  if (existing && existing.id !== existingSubmissionId) {
     errors.push(`Seed ${claims.seed_domain} sudah disubmit sebagai ${existing.id} — kirim sebagai update, bukan submisi baru.`);
   }
   return { ok: errors.length === 0, errors, warnings };
@@ -319,7 +322,7 @@ async function processSubmitJob(ctx: Ctx, job: Record<string, unknown>) {
       return;
     }
     const claims = validation.claims;
-    const pre = preflightChecks(ctx, claims, validation.dossierPages, teamId);
+    const pre = preflightChecks(ctx, claims, validation.dossierPages, teamId, payload.existingSubmissionId);
     if (!pre.ok) {
       setStatus("FAILED");
       ctx.db.query("UPDATE queue_jobs SET error_json = ? WHERE id = ?").run(JSON.stringify({ errors: pre.errors, warnings: pre.warnings }), String(job.id));
