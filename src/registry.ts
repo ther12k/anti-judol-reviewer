@@ -1,6 +1,8 @@
-// Item registry — the 30 scorable codes (design § Item registry).
-// Count verified: 5 basic + 5 cluster + 12 money/ad/legal + 8 action = 30.
+// Item registry — the 29 scorable codes (design § Item registry).
+// Count verified: 5 basic + 5 cluster + 11 money/ad/legal + 8 action = 29.
 // DEEP_* (10 codes) are NOT in this registry: the live portal did not accept them.
+// LEGAL_CLAIM was removed 2026-12-06: the portal has no such item (verified via
+// VM browser test 2026-12-06 23:46) — it scores 0 with reason "not in portal item list".
 
 export type JudgeClass = "AUTO" | "SEMI" | "JURI";
 
@@ -26,7 +28,6 @@ export const REGISTRY: Record<string, ItemDef> = {
   KLASTER_10: { code: "KLASTER_10", points: 3, cls: "AUTO", group: "cluster", what: "At least 10 verified domains in the cluster" },
   KLASTER_DOSSIER: { code: "KLASTER_DOSSIER", points: 3, cls: "SEMI", group: "cluster", what: "Domain-rotation timeline, network map, complete archive" },
   // Money, advertising and legal
-  LEGAL_CLAIM: { code: "LEGAL_CLAIM", points: 2, cls: "AUTO", group: "basic", what: "The site's own licence claim, terms, 18+ badge or official contact" },
   LEGAL_INCONSISTENT: { code: "LEGAL_INCONSISTENT", points: 3, cls: "SEMI", group: "money", what: "A licence or entity claim proven inconsistent" },
   ADS_NETWORK: { code: "ADS_NETWORK", points: 3, cls: "AUTO", group: "money", what: "An ad network, AdSense or Meta ad integration, live and executed" },
   ADS_REDIRECT: { code: "ADS_REDIRECT", points: 3, cls: "AUTO", group: "money", what: "An ad redirect chain to a mirror, maximum 5 hops" },
@@ -49,7 +50,7 @@ export const REGISTRY: Record<string, ItemDef> = {
   ACT_FULL: { code: "ACT_FULL", points: 5, cls: "JURI", group: "action", what: "Cluster of 10+, a payment rail, 2+ takedowns, a reproducible dossier" },
 };
 
-export const BASIC_GROUP = ["EVID_BASIC", "EVID_ACTIVE", "EVID_FINGERPRINT", "EVID_KEYWORD", "LEGAL_CLAIM", "LINK_ALT"];
+export const BASIC_GROUP = ["EVID_BASIC", "EVID_ACTIVE", "EVID_FINGERPRINT", "EVID_KEYWORD", "LINK_ALT"];
 export const BASIC_CAP = 8;
 export const CLUSTER_CAP = 20;
 export const CLUSTER_FULL_UNTIL = 4; // clusters 1-4 full rate, 5th+ x0.5

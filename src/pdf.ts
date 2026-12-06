@@ -187,6 +187,161 @@ export function extractPdfPages(buf: Buffer): { pages: string[]; pageCount: numb
   return { pages: texts, pageCount };
 }
 
+export interface PageImageMap {
+  /** false when no page objects could be found at all — per-page results are unreliable */
+  parseOk: boolean;
+  /** pageHasImage[i] = page i+1 contains at least one Image XObject */
+  pageHasImage: boolean[];
+  pageCount: number;
+}
+
+// --- Image XObject scan (pre-submit checker, 2026-12-06) ---
+// A page "has an image" when one of its Resources /XObject entries resolves
+// to an object with /Subtype /Image, directly or via one level of /Form
+// XObject nesting. /Resources may be inherited from the /Pages node.
+// Heuristic limits (documented, not hidden): inline images (BI…ID…EI in a
+// content stream) are NOT detected, and dict scanning assumes Resources
+// dicts contain no literal strings with "<<" inside. Dossiers built by
+// src/pdfgen.ts and standard generators use XObjects, so this covers the
+// rehearsal cases. Page order is file order — the same order extractPdfPages
+// uses, so evidence_page N maps to the same page in both functions.
+
+function balancedDict(s: string, start: number): string | null {
+  if (s.slice(start, start + 2) !== "<<") return null;
+  let depth = 0;
+  let i = start;
+  while (i < s.length - 1) {
+    if (s[i] === "<" && s[i + 1] === "<") {
+      depth++;
+      i += 2;
+      continue;
+    }
+    if (s[i] === ">" && s[i + 1] === ">") {
+      depth--;
+      i += 2;
+      if (depth === 0) return s.slice(start, i);
+      continue;
+    }
+    i++;
+  }
+  return null;
+}
+
+function dictAfterKey(body: string, key: string): string | null {
+  const idx = body.indexOf(key);
+  if (idx < 0) return null;
+  let i = idx + key.length;
+  while (i < body.length && /\s/.test(body[i])) i++;
+  if (body.slice(i, i + 2) === "<<") return balancedDict(body, i);
+  return null;
+}
+
+function refAfterKey(body: string, key: string): number | null {
+  const idx = body.indexOf(key);
+  if (idx < 0) return null;
+  const m = body.slice(idx + key.length).match(/^\s*(\d+)\s+\d+\s+R/);
+  return m ? parseInt(m[1], 10) : null;
+}
+
+function xobjectRefs(resourcesDict: string, objects: Map<number, string>): number[] {
+  const refs: number[] = [];
+  const idx = resourcesDict.indexOf("/XObject");
+  if (idx < 0) return refs;
+  let i = idx + "/XObject".length;
+  while (i < resourcesDict.length && /\s/.test(resourcesDict[i])) i++;
+  let dict: string | null = null;
+  if (resourcesDict.slice(i, i + 2) === "<<") {
+    dict = balancedDict(resourcesDict, i);
+  } else {
+    const ref = resourcesDict.slice(i).match(/^(\d+)\s+\d+\s+R/);
+    if (ref) dict = objects.get(parseInt(ref[1], 10)) ?? null;
+  }
+  if (!dict) return refs;
+  const refRe = /(\d+)\s+\d+\s+R/g;
+  let m: RegExpExecArray | null;
+  while ((m = refRe.exec(dict))) refs.push(parseInt(m[1], 10));
+  return refs;
+}
+
+function resourcesDictForPage(
+  pageBody: string,
+  objects: Map<number, string>,
+): string | null {
+  const own = dictAfterKey(pageBody, "/Resources");
+  if (own) return own;
+  const ownRef = refAfterKey(pageBody, "/Resources");
+  if (ownRef) {
+    const d = objects.get(ownRef);
+    if (d) return d;
+  }
+  // Inherited from the /Pages node.
+  const parentRef = refAfterKey(pageBody, "/Parent");
+  if (parentRef) {
+    const parent = objects.get(parentRef);
+    if (parent) {
+      const inh = dictAfterKey(parent, "/Resources");
+      if (inh) return inh;
+      const inhRef = refAfterKey(parent, "/Resources");
+      if (inhRef) return objects.get(inhRef) ?? null;
+    }
+  }
+  return null;
+}
+
+function xobjectHasImage(
+  ref: number,
+  objects: Map<number, string>,
+  depth: number,
+): boolean {
+  const dict = objects.get(ref);
+  if (!dict) return false;
+  if (/\/Subtype\s*\/Image\b/.test(dict)) return true;
+  if (depth <= 0) return false;
+  if (!/\/Subtype\s*\/Form\b/.test(dict)) return false;
+  const res = dictAfterKey(dict, "/Resources") ?? (() => {
+    const r = refAfterKey(dict, "/Resources");
+    return r ? objects.get(r) ?? null : null;
+  })();
+  if (!res) return false;
+  return xobjectRefs(res, objects).some((r) => xobjectHasImage(r, objects, depth - 1));
+}
+
+export function pageImageMap(buf: Buffer): PageImageMap {
+  const raw = buf.toString("latin1");
+  // Object dicts: text between "N 0 obj" and the first "stream" / "endobj".
+  const objects = new Map<number, string>();
+  const headerRe = /(\d+)\s+\d+\s+obj/g;
+  let hm: RegExpExecArray | null;
+  while ((hm = headerRe.exec(raw))) {
+    const num = parseInt(hm[1], 10);
+    const start = hm.index + hm[0].length;
+    const endStream = raw.indexOf("stream", start);
+    const endObj = raw.indexOf("endobj", start);
+    const end = endStream >= 0 && (endObj < 0 || endStream < endObj) ? endStream : endObj;
+    if (end < 0) continue;
+    objects.set(num, raw.slice(start, end));
+  }
+
+  // Page objects in document order (same order extractPdfPages uses).
+  const pageObjRe = /(\d+)\s+(\d+)\s+obj((?:(?!endobj)[\s\S])*?)\/Type\s*\/Page(?!s)((?:(?!endobj)[\s\S])*?)endobj/g;
+  const pageBodies: string[] = [];
+  let pm: RegExpExecArray | null;
+  while ((pm = pageObjRe.exec(raw))) pageBodies.push(pm[3] + pm[4]);
+
+  let pageCount = 0;
+  const countRe = /\/Type\s*\/Pages[^>]*?\/Count\s+(\d+)/g;
+  let cm: RegExpExecArray | null;
+  while ((cm = countRe.exec(raw))) pageCount = Math.max(pageCount, parseInt(cm[1], 10));
+  if (pageCount === 0) pageCount = pageBodies.length;
+
+  const pageHasImage = pageBodies.map((body) => {
+    const res = resourcesDictForPage(body, objects);
+    if (!res) return false;
+    return xobjectRefs(res, objects).some((r) => xobjectHasImage(r, objects, 1));
+  });
+  return { parseOk: pageBodies.length > 0, pageHasImage, pageCount };
+}
+
 // CLI test: bun src/pdf.ts <file.pdf> [page]
 if (import.meta.main) {
   const file = process.argv[2];

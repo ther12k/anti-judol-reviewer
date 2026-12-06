@@ -14,7 +14,8 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
-import { extractPdfPages } from "./pdf.ts";
+import { extractPdfPages, pageImageMap } from "./pdf.ts";
+import { deriveClusterId, NO_IMAGE_REASON } from "./validate.ts";
 import { buildDossierPdf } from "./pdfgen.ts";
 import { judgeClaim } from "./judge.ts";
 import { scoreSubmission, type Verdict } from "./scoring.ts";
@@ -287,12 +288,7 @@ function recordAiAttemptIfMissing(ctx: Ctx, teamId: string, claims: ClaimsDoc) {
   ).run(newId(), "key-ther12k-netra", teamId, aiUsed.slice(0, 120), "recorded", "success", 0, claims.seed_domain, null, 1, nowIso());
 }
 
-function deriveClusterId(seedDomain: string, signalClasses: string[]): string {
-  const h = createHash("sha256").update([seedDomain, ...[...signalClasses].sort()].join("|")).digest("hex").slice(0, 8);
-  return `CL-${h}`;
-}
-
-async function processSubmitJob(ctx: Ctx, job: Record<string, unknown>) {
+export async function processSubmitJob(ctx: Ctx, job: Record<string, unknown>) {
   const payload = JSON.parse(String(job.payload_json)) as { claimsPath: string; dossierPath: string; dossierHash: string; combined: boolean; existingSubmissionId: string | null };
   const teamId = String(job.team_id);
   const setStatus = (status: string, extra: Record<string, unknown> = {}) => {
@@ -361,12 +357,26 @@ async function processSubmitJob(ctx: Ctx, job: Record<string, unknown>) {
 
     // Judging (staged, with simulated latency so the queue/dashboard behave live).
     ctx.db.query("UPDATE submissions SET status = 'JUDGING' WHERE id = ?").run(submissionId);
-    const verdicts: { item_code: string; evidence_page: number; ref_id?: string; verdict: Verdict; reason: string }[] = [];
+    // Pre-submit checker, image rule (portal): a DIHITUNG claim whose evidence
+    // page has no image scores 0. If the PDF cannot be scanned at all, fail
+    // open (keep the judge's verdict) and audit it.
+    const imageMap = pageImageMap(dossierBuf);
+    if (!imageMap.parseOk) {
+      audit(ctx, "system", "imagecheck.unavailable", "submission", submissionId, { seed: claims.seed_domain });
+    }
+    const verdicts: { item_code: string; evidence_page: number; ref_id?: string; verdict: Verdict; reason: string; score_reason?: string }[] = [];
+    const claimRowIds: string[] = [];
     for (const c of claims.claims) {
       await sleep(350);
-      const v = judgeClaim({ item_code: c.item_code, evidence_page: c.evidence_page, ref_id: c.ref_id, pages: validation.dossierPages, seed_domain: claims.seed_domain });
-      verdicts.push({ item_code: c.item_code, evidence_page: c.evidence_page, ref_id: c.ref_id, verdict: v.verdict, reason: v.reason });
+      let v = judgeClaim({ item_code: c.item_code, evidence_page: c.evidence_page, ref_id: c.ref_id, pages: validation.dossierPages, seed_domain: claims.seed_domain });
+      let scoreReason: string | undefined;
+      if (v.verdict === "DIHITUNG" && imageMap.parseOk && !imageMap.pageHasImage[c.evidence_page - 1]) {
+        v = { verdict: "TIDAK VALID", reason: NO_IMAGE_REASON(c.evidence_page) };
+        scoreReason = v.reason;
+      }
+      verdicts.push({ item_code: c.item_code, evidence_page: c.evidence_page, ref_id: c.ref_id, verdict: v.verdict, reason: v.reason, score_reason: scoreReason });
       const claimId = newId();
+      claimRowIds.push(claimId);
       ctx.db.query(
         "INSERT INTO claims (id, submission_id, item_code, evidence_page, ref_id, verdict, verdict_reason, points_awarded, score_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
       ).run(claimId, submissionId, c.item_code, c.evidence_page, c.ref_id ?? null, v.verdict, v.reason, 0, "");
@@ -397,7 +407,7 @@ async function processSubmitJob(ctx: Ctx, job: Record<string, unknown>) {
     }
     const submissionIndex = teamSubmissionCount(ctx, teamId);
     const result = scoreSubmission({
-      claims: verdicts.map((v) => ({ item_code: v.item_code, verdict: v.verdict })),
+      claims: verdicts.map((v) => ({ item_code: v.item_code, verdict: v.verdict, score_reason: v.score_reason })),
       isFirstReporter,
       clusterIndex,
       submissionIndex,
@@ -405,10 +415,14 @@ async function processSubmitJob(ctx: Ctx, job: Record<string, unknown>) {
       stackDiscounts: getSetting(ctx, "stack_discounts", "false") === "true",
       confirmedFalse: 0,
     });
-    for (const t of result.trace) {
+    // Apply the trace per claim ROW (not per item_code): duplicate codes have
+    // one trace entry per occurrence, and updating by code would stamp the
+    // last entry onto every row of that code.
+    for (let i = 0; i < result.trace.length; i++) {
+      const t = result.trace[i];
       ctx.db.query(
-        "UPDATE claims SET verdict = ?, verdict_reason = ?, points_awarded = ?, score_reason = ? WHERE submission_id = ? AND item_code = ?",
-      ).run(t.verdict_out, t.reason, t.counted_points, t.reason, submissionId, t.item_code);
+        "UPDATE claims SET verdict = ?, verdict_reason = ?, points_awarded = ?, score_reason = ? WHERE id = ?",
+      ).run(t.verdict_out, t.reason, t.counted_points, t.reason, claimRowIds[i]);
     }
     ctx.db.query(
       "UPDATE submissions SET status = 'SCORED', cluster_id = ?, provisional_points = ?, final_points = ?, score_trace_json = ? WHERE id = ?",
@@ -517,11 +531,8 @@ export function buildPackageFromVerification(v: VerifyResult, teamId: string): {
     });
     page++;
   }
-  if (v.licence) {
-    claims.claims.push({ item_code: "LEGAL_CLAIM", evidence_page: page });
-    pages.push({ title: "4. Klaim legal situs", body: "Lisensi / syarat / kontak resmi situs terlihat di halaman yang diambil pipeline (lisensi, PAGCOR/BMM/iTech, atau badge 18+)." });
-    page++;
-  }
+  // NOTE: no LEGAL_CLAIM here — the portal has no such item (removed from the
+  // registry 2026-12-06); a licence mention alone scores 0.
   if (v.trackers.length > 0) {
     claims.claims.push({ item_code: "ADS_NETWORK", evidence_page: page });
     pages.push({

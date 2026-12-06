@@ -21,7 +21,7 @@ describe("committee sample", () => {
 });
 
 describe("basic-info cap", () => {
-  test("combined duplicates: basic group capped at 8", () => {
+  test("combined duplicates: only the first claim per code counts (portal dedup)", () => {
     const r = scoreSubmission({
       ...base,
       claims: [
@@ -34,20 +34,23 @@ describe("basic-info cap", () => {
         { item_code: "LINK_ALT", verdict: "DIHITUNG" },
       ],
     });
-    // 3+2+2+2 = 9 nominal basic -> cap 8: LINK_ALT (2) does not fit in the
-    // remaining 1 point, so it is cut whole; counted basic = 7.
-    expect(r.basicTotal).toBe(7);
-    expect(r.final).toBe(7);
-    expect(r.trace.filter((t) => t.verdict_out === "TIDAK DIHITUNG").length).toBe(1);
+    // Portal rule (pre-submit checker 2026-12-06): only the first claim per
+    // code scores. 2nd/3rd EVID_BASIC and 2nd EVID_KEYWORD are duplicates (0);
+    // LEGAL_CLAIM is not a portal item (0). Counted basic = 1 + 1 + 2 = 4.
+    expect(r.basicTotal).toBe(4);
+    expect(r.final).toBe(4);
+    expect(r.trace.filter((t) => t.verdict_out === "TIDAK DIHITUNG").length).toBe(4);
+    expect(r.trace.filter((t) => t.reason === "duplicate — only the first claim per code counts").length).toBe(3);
+    expect(r.trace.find((t) => t.item_code === "LEGAL_CLAIM")!.reason).toBe("not in portal item list");
   });
-  test("distinct basic codes sum to exactly 8 — no cut", () => {
+  test("distinct basic codes sum to 6 — no cut (LEGAL_CLAIM is not a portal item)", () => {
     const r = scoreSubmission({
       ...base,
-      claims: ["EVID_BASIC", "EVID_ACTIVE", "EVID_FINGERPRINT", "EVID_KEYWORD", "LEGAL_CLAIM", "LINK_ALT"].map(
+      claims: ["EVID_BASIC", "EVID_ACTIVE", "EVID_FINGERPRINT", "EVID_KEYWORD", "LINK_ALT"].map(
         (item_code) => ({ item_code, verdict: "DIHITUNG" as const }),
       ),
     });
-    expect(r.final).toBe(8);
+    expect(r.final).toBe(6);
   });
 });
 

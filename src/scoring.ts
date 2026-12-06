@@ -86,20 +86,45 @@ export function scoreSubmission(input: ScoreInput): ScoreResult {
     verdict_in: c.verdict,
     verdict_out: c.verdict,
     counted_points: 0,
-    reason: "",
+    // A caller-supplied specific reason (e.g. the image check) survives
+    // scoring: generic reasons below only fill in when this is empty.
+    reason: c.score_reason ?? "",
   }));
   const byCode = (code: string) => trace.find((t) => t.item_code === code)!;
 
+  // Step 0 — per-code dedup (portal rule, pre-submit checker 2026-12-06):
+  // only the FIRST claim per item_code (claims.json order) scores. Later
+  // duplicates are TIDAK DIHITUNG. Unknown codes (not in the portal item
+  // list, e.g. LEGAL_CLAIM) also score 0 here. This runs before every
+  // cap/gate/milestone so a duplicate can never consume cap headroom or
+  // satisfy a gate.
+  const seenCodes = new Set<string>();
+  for (const t of trace) {
+    if (!REGISTRY[t.item_code]) {
+      t.verdict_out = "TIDAK DIHITUNG";
+      t.reason = "not in portal item list";
+      continue;
+    }
+    if (seenCodes.has(t.item_code)) {
+      t.verdict_out = "TIDAK DIHITUNG";
+      t.reason = "duplicate — only the first claim per code counts";
+    } else {
+      seenCodes.add(t.item_code);
+    }
+  }
+
   // Step 1 — eligible set: only DIHITUNG enters. DITAHAN contributes 0 and is
-  // excluded from every cap, gate, threshold and multiplier.
-  let eligible = trace.filter((t) => t.verdict_in === "DIHITUNG");
+  // excluded from every cap, gate, threshold and multiplier. Eligible is
+  // read from verdict_out (not verdict_in) so step-0 duplicates and unknown
+  // codes never consume cap headroom or satisfy a gate.
+  let eligible = trace.filter((t) => t.verdict_out === "DIHITUNG");
   for (const t of trace) {
     if (t.verdict_in === "DITAHAN") {
       t.counted_points = 0;
-      t.reason = "DITAHAN — ditahan untuk peninjauan komite; 0 sementara, tidak masuk cap/gate/pengali.";
+      if (!t.reason) t.reason = "DITAHAN — ditahan untuk peninjauan komite; 0 sementara, tidak masuk cap/gate/pengali.";
     } else if (t.verdict_in === "TIDAK VALID") {
       t.counted_points = 0;
-      t.reason = "TIDAK VALID — 0.";
+      if (!t.reason) t.reason = "TIDAK VALID — 0.";
     }
   }
 

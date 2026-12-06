@@ -21,6 +21,7 @@ import {
   type ApiScope,
 } from "./auth.ts";
 import { validatePackage, preflightChecks, enqueueSubmit, queuePosition, gapWaitSeconds, startWorker } from "./queue.ts";
+import { previewSubmission, previewContext } from "./validate.ts";
 import { scoreSubmission, type Verdict } from "./scoring.ts";
 import { REGISTRY, BASIC_CAP, CLUSTER_CAP, GAP_SECONDS } from "./registry.ts";
 import { shell, esc, verdictBadge, fmtGap, greeting, gapRing, icon, type TabKey } from "./ui.ts";
@@ -568,6 +569,26 @@ const app = new Elysia()
         const pre = preflightChecks(ctx, v.claims, v.dossierPages, TEAM_ID);
         return json({ ok: pre.ok && v.ok, structural: v, preflight: pre, nominal_points: v.nominalPoints }, pre.ok ? 200 : 422);
       })
+      // Pre-submit checker (portal rules, docs/pre-submit-checker.md):
+      // validate only — queues NOTHING. Same upload shape as submit.
+      .post("/submissions/validate", async ({ request }) => {
+        const pkg = await readPackage(request);
+        if ("error" in pkg) return pkg.error;
+        let claims: { seed_domain: string; claims: { item_code: string; evidence_page: number; ref_id?: string }[] };
+        try {
+          claims = JSON.parse(pkg.claimsBuf.toString("utf8"));
+        } catch {
+          return json({ ok: false, errors: ["claims.json tidak bisa diparse (bukan JSON valid)."] }, 422);
+        }
+        if (!Array.isArray(claims.claims) || !claims.seed_domain) {
+          return json({ ok: false, errors: ["claims.json harus berisi seed_domain dan daftar claims."] }, 422);
+        }
+        if (pkg.dossierBuf.subarray(0, 4).toString() !== "%PDF") {
+          return json({ ok: false, errors: ["Dossier bukan file PDF."] }, 422);
+        }
+        const validation = previewSubmission(claims, pkg.dossierBuf, previewContext(ctx, TEAM_ID, claims));
+        return json({ ok: true, validation, queued: false, message: "Preview saja — tidak ada yang masuk antrian." });
+      })
       .post("/submissions", async ({ request }) => {
         const pkg = await readPackage(request);
         if ("error" in pkg) return pkg.error;
@@ -577,8 +598,11 @@ const app = new Elysia()
         // immediate, specific rejection — but the upload is still accepted
         // into the queue only when structurally valid. Pre-flight (evidence
         // quality) runs async in the worker and never spends the gap.
+        // The pre-submit checker block rides along so the submitter sees the
+        // portal-rule verdicts (dedup / image / preview) at submit time.
+        const validation = v.claims ? previewSubmission(v.claims, pkg.dossierBuf, previewContext(ctx, TEAM_ID, v.claims)) : null;
         const receipt = enqueueSubmit(ctx, { claimsBuf: pkg.claimsBuf, dossierBuf: pkg.dossierBuf, claimsName: "claims.json", dossierName: "dossier.pdf" }, TEAM_ID, pkg.combined, false);
-        return json({ ...receipt, message: "Diterima ke antrian. Judging/scoring berjalan async — cek status_url." }, 202);
+        return json({ ...receipt, validation, message: "Diterima ke antrian. Judging/scoring berjalan async — cek status_url." }, 202);
       })
       .get("/submissions", () => json({ submissions: submissionsList(TEAM_ID) }))
       .get("/submissions/:id", ({ params }) => {
@@ -669,9 +693,9 @@ const app = new Elysia()
         // Full rescore of the submission (and its cluster mates) from step 1.
         const subId = String(claim.submission_id);
         const sub = ctx.db.query("SELECT * FROM submissions WHERE id = ?").get(subId) as Record<string, unknown>;
-        const claims = ctx.db.query("SELECT item_code, verdict FROM claims WHERE submission_id = ?").all(subId) as { item_code: string; verdict: Verdict }[];
+        const claimRows = ctx.db.query("SELECT id, item_code, verdict FROM claims WHERE submission_id = ? ORDER BY rowid").all(subId) as { id: string; item_code: string; verdict: Verdict }[];
         const result = scoreSubmission({
-          claims,
+          claims: claimRows.map((c) => ({ item_code: c.item_code, verdict: c.verdict })),
           isFirstReporter: true,
           clusterIndex: sub.cluster_id ? 1 : 0,
           submissionIndex: 1,
@@ -679,9 +703,12 @@ const app = new Elysia()
           stackDiscounts: getSetting(ctx, "stack_discounts", "false") === "true",
           confirmedFalse: 0,
         });
-        for (const t of result.trace) {
-          ctx.db.query("UPDATE claims SET verdict = ?, points_awarded = ?, score_reason = ? WHERE submission_id = ? AND item_code = ?").run(
-            t.verdict_out, t.counted_points, t.reason, subId, t.item_code,
+        // Apply per claim ROW (not per item_code) — duplicate codes have one
+        // trace entry per occurrence.
+        for (let i = 0; i < result.trace.length; i++) {
+          const t = result.trace[i];
+          ctx.db.query("UPDATE claims SET verdict = ?, points_awarded = ?, score_reason = ? WHERE id = ?").run(
+            t.verdict_out, t.counted_points, t.reason, claimRows[i].id,
           );
         }
         ctx.db.query("UPDATE submissions SET provisional_points = ?, final_points = ?, score_trace_json = ? WHERE id = ?").run(

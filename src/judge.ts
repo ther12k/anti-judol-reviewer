@@ -153,12 +153,6 @@ export function judgeClaim(input: JudgeInput): JudgeVerdict {
     }
     case "KLASTER_DOSSIER":
       return { verdict: "DITAHAN", reason: "Item SEMI — timeline rotasi domain dan peta jaringan butuh peninjauan komite." };
-    case "LEGAL_CLAIM": {
-      if (anyOf(pageText, "lisensi", "licence", "license", "terms", "18+", "pagcor", "bmm", "itech", "kontak resmi", "official contact")) {
-        return { verdict: "DIHITUNG", reason: "Klaim lisensi / syarat / kontak resmi situs terlihat di halaman yang dirujuk." };
-      }
-      return { verdict: "TIDAK VALID", reason: "Tidak ada klaim lisensi, syarat, atau kontak resmi yang terlihat di halaman yang dirujuk." };
-    }
     case "LEGAL_INCONSISTENT": {
       if (anyOf(pageText, "tidak konsisten", "inkonsisten", "palsu", "tidak terdaftar")) {
         return { verdict: "DIHITUNG", reason: "Ketidakkonsistenan klaim lisensi/entitas terbukti di halaman yang dirujuk." };
