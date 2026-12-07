@@ -20,7 +20,7 @@ import { openStore, seed, type Ctx } from "../src/store.ts";
 // Minimal PDF builder for tests: pages with an optional 1x1 RGB Image XObject.
 // Object layout: 1 Catalog, 2 Pages, 3 Font, 4 Image (shared), then per page
 // i: page obj 5+i*2, content obj 6+i*2.
-function buildTestPdf(pages: { text: string; image: boolean }[]): Buffer {
+export function buildTestPdf(pages: { text: string; image: boolean }[]): Buffer {
   const objects: { num: number; body: Buffer }[] = [];
   const addObj = (num: number, body: string | Buffer) =>
     objects.push({ num, body: Buffer.isBuffer(body) ? body : Buffer.from(body, "latin1") });

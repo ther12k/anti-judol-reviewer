@@ -65,6 +65,14 @@ const json = (data: unknown, status = 200, extraHeaders: Record<string, string> 
 const err = (status: number, code: string, message: string, extra: Record<string, unknown> = {}) =>
   json({ error: code, message, ...extra }, status);
 
+// Window gate (change #6 — window closed 2026-12-06 23:59 WIB): when the
+// submission window is closed, intake rejects BEFORE any validation or
+// queueing work — no queue entry, no gap spent, no score change. Validate
+// (preview-only) and reads stay open.
+const isWindowOpen = () => getSetting(ctx, "window_open", "true") !== "false";
+const windowClosedErr = () =>
+  err(422, "window_closed", "Jendela submit sudah ditutup — sim tidak lagi menerima submisi baru.");
+
 type AuthInfo =
   | { kind: "operator" }
   | { kind: "apikey"; scope: ApiScope; keyId: string }
@@ -590,6 +598,7 @@ const app = new Elysia()
         return json({ ok: true, validation, queued: false, message: "Preview saja — tidak ada yang masuk antrian." });
       })
       .post("/submissions", async ({ request }) => {
+        if (!isWindowOpen()) return windowClosedErr();
         const pkg = await readPackage(request);
         if ("error" in pkg) return pkg.error;
         const v = validatePackage({ claimsBuf: pkg.claimsBuf, dossierBuf: pkg.dossierBuf, claimsName: "claims.json", dossierName: "dossier.pdf" }, pkg.combined);
@@ -613,6 +622,7 @@ const app = new Elysia()
         return json({ ...sub, claims });
       })
       .post("/submissions/:id/update", async ({ request, params }) => {
+        if (!isWindowOpen()) return windowClosedErr();
         const id = decodeURIComponent(params.id);
         const sub = ctx.db.query("SELECT * FROM submissions WHERE id = ?").get(id) as Record<string, unknown> | null;
         if (!sub) return err(404, "not_found", "Submisi tidak ditemukan.");

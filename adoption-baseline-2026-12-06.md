@@ -437,3 +437,144 @@ Rizky's decision (2026-12-06): (1) dashboard login via Gmail (Google OAuth 2.0),
   file is named from the dossier hash only, so two submissions with
   byte-identical dossiers would overwrite each other's claims file. Not fixed
   in this change.
+
+## Change record #5 — pre-submit checker: portal dedup, image check, score preview (2026-12-07 ~00:00–00:10 WIB)
+
+- Requirement: docs/pre-submit-checker.md (Rizky, 2026-12-06 23:43 WIB, via
+  hackathon chat): AJR must validate like the IMPHNEN portal before
+  accepting — (1) dedup per item_code, only the FIRST claim per code scores
+  (v14's 40 items scored only 4 codes); (2) screenshot check, every evidence
+  page must contain an image (v15 ACT_TICKET scored 0 — page 8 had no image);
+  (3) score preview from distinct passing codes.
+- Registry correction (verified via VM browser test 2026-12-06 23:46, main
+  hackathon chat): LEGAL_CLAIM is NOT in the portal's item list. Removed from
+  the registry (30 → 29 codes), from BASIC_GROUP, from the judge's switch,
+  and from the pipeline package generator (queue.ts). It now scores 0 with
+  reason "not in portal item list". EVID_FINGERPRINT is 1 point — registry
+  already said 1, no change.
+- Files changed (one coherent change):
+  - `src/validate.ts` (new) — the ONE shared module for the rules: dedup,
+    image verdicts, score preview via scoreSubmission, preview context
+    (mirrors the worker's cluster logic), deriveClusterId (moved here from
+    queue.ts so the worker can import the checker without a cycle).
+  - `src/scoring.ts` — step 0 dedup (strict claims.json order, first wins;
+    later duplicates TIDAK DIHITUNG, reason "duplicate — only the first
+    claim per code counts") + unknown codes → TIDAK DIHITUNG, reason "not in
+    portal item list", both before every cap/gate/milestone; eligible set now
+    read from verdict_out so duplicates can never consume cap headroom or
+    satisfy a gate; caller-supplied specific reasons (score_reason) survive
+    scoring instead of being overwritten by generic reasons.
+  - `src/pdf.ts` — `pageImageMap`: per-page Image XObject detection (page
+    Resources /XObject, inherited Resources fallback, one level of Form
+    XObject nesting). Inline images (BI…ID…EI) are NOT detected — documented
+    limitation. Page order is file order, same as extractPdfPages, so
+    evidence_page N maps to the same page in both.
+  - `src/queue.ts` — pipeline generator no longer emits LEGAL_CLAIM; worker
+    applies the image rule in the judging loop (DIHITUNG + imageless page →
+    TIDAK VALID with the no-image reason, reason preserved via score_reason);
+    if the PDF cannot be scanned at all, the worker fails open (keeps the
+    judge's verdict) and audits it; trace is now applied per claim ROW (not
+    per item_code) — required for duplicates to record correctly.
+  - `src/server.ts` — new `POST /api/v1/submissions/validate` (same upload
+    shape as submit, same auth; returns per-item verdicts + preview score,
+    queues NOTHING); the submit 202 receipt now includes the validation
+    block; audit rescore also fixed to per-row updates.
+  - `src/registry.ts`, `src/judge.ts` — LEGAL_CLAIM removal (above).
+  - `docs/pre-submit-checker.md` — status updated to built + deployed live.
+  - `test/scoring.test.ts` — TWO tests updated to the corrected portal
+    behaviour (not relaxed): "combined duplicates" now expects dedup
+    (basicTotal 4, final 4, 4 TIDAK DIHITUNG) and "distinct basic codes"
+    now sums to 6 (LEGAL_CLAIM gone). Comments explain the rule change.
+  - `test/validate.test.ts` (new, 15 tests) — dedup in scoring, LEGAL_CLAIM
+    → 0, image map (XObject / text-only / unparseable), preview math
+    (counted, no-image, dedup, JURI held, cannot-verify excluded), and
+    endpoint tests against a spawned server (validate returns a preview and
+    queues nothing, no-image preview 0, validate requires auth, submit
+    receipt includes validation).
+- Decisions on the spec's open questions: WARN, never reject — failing items
+  are zeroed WITH a reason; the submission is still accepted (202). Only
+  structural validation still hard-rejects (422). Separate validate endpoint
+  + validation block in the submit receipt. Image method: XObject parsing
+  (above). Preview assumes DIHITUNG for AUTO/SEMI items and DITAHAN for
+  JURI (they never auto-finalise); the preview note says the final score can
+  differ after judging.
+- Checks — local (exit codes): `bun test` → **59 pass / 0 fail, exit 0**
+  (was 44; +15 new). `bun build --target=bun src/server.ts` → exit 0,
+  0.55 MB, sha256 ddd0820e…. E2E from source with temp DATA_DIR
+  (`/tmp/ajr-e2e.ts`, throwaway token, combined package with a duplicate
+  EVID_BASIC): all 9 checks PASS — validate preview 2 (counted/duplicate/
+  counted), submit 202 with validation preview 2, submission reached SCORED,
+  real final_points 2 (dedup applied), claim rows first-DIHITUNG / dup-0 /
+  keyword-DIHITUNG, duplicate row reason is the dedup reason.
+- Checks — live (deployed, same InstaBox URL): bundle transferred with
+  `scripts/transfer.py` (90 chunks, remote sha256 matches local,
+  BUN_TARGET_OK). Sim restarted by PID (old 214744 → new 224121) with the
+  operator token from the on-machine server log only (never printed/copied
+  out). MCP bundle unchanged and NOT restarted (PID 214745 still running).
+  Live verification ~00:07 WIB: `/` → 200; `POST /api/v1/submissions/validate`
+  → 200, queued=false, preview_score 2, items counted/duplicate/counted,
+  distinct_codes 2; teams/me before and after: score 30, subs 4, gap 0 —
+  subs unchanged (nothing queued); MCP public no-auth initialize → 401
+  (listening, enforcing auth).
+- Pushed to the public repo (snapshot API): commit 8f976a4d, 26 files, head
+  verified 73c5e46d before pushing, no divergence. Sync record updated
+  (5 entries).
+- NOT fixed here (still open): claims-file collision for byte-identical
+  dossiers (stress test §8.2). Note: the repo's `sim-bundle.mjs` is a stale
+  build artifact from an earlier build — the deployed bundle is
+  /tmp/sim-bundle.mjs (ddd0820e…); rebuild after checkout per README.
+
+## Change record #6 — window gate: intake rejects when the window is closed (2026-12-07 ~08:05 WIB)
+
+- Requirement (Rizky, 2026-12-06 22:47 WIB "Nnti dmatikan test submitny",
+  approved 2026-12-07 08:01 WIB): the submission window closed 2026-12-06
+  23:59 WIB, but intake never checked it — POST /submissions and POST
+  /submissions/:id/update accepted with no window check; the dashboard only
+  showed window_close_at as a label. A `window_open` setting already
+  existed (seeded "true" in store.ts:140, toggled by POST
+  /admin/window/open|close, operator-token auth) but nothing read it.
+- Fix (one coherent change, only `src/server.ts` + tests): a module-level
+  `isWindowOpen()` helper (`getSetting(ctx, "window_open", "true") !==
+  "false"`) is checked FIRST in both intake handlers, before readPackage /
+  lookup / validation / queueing. When closed both return 422
+  `window_closed` ("Jendela submit sudah ditutup — sim tidak lagi menerima
+  submisi baru."). No queue entry, no gap spent, no score change.
+  POST /submissions/validate (preview-only, queues nothing) and all reads
+  (dashboard, leaderboard, teams/me, receipts) are intentionally untouched
+  and keep working while closed.
+- Tests: `test/window.test.ts` (new, 6 tests, own spawned server on port
+  3193 with temp DATA_DIR): closed submit → 422 window_closed + nothing
+  queued (submissions list 0, submissions_used 0); closed update on a
+  nonexistent id → 422 window_closed (gate runs before the lookup); validate
+  still 200 with preview 2 + queued false while closed; reads 200 while
+  closed; reopen → submit 202; reopen → update 202. To reuse the
+  image-bearing PDF builder, `buildTestPdf` in test/validate.test.ts is now
+  exported (one-word change, no behaviour change).
+- Checks — local (exit codes): `bun test` → **65 pass / 0 fail, exit 0**
+  (was 59; +6 new). `bun build --target=bun src/server.ts` → exit 0,
+  0.55 MB, sha256 e58ddf1e…. E2E from source with temp DATA_DIR (port 3199,
+  throwaway token, multipart upload): close → submit 422 window_closed,
+  update 422 window_closed, validate 200 queued=false, teams/me subs 0;
+  reopen → submit 202 QUEUED Q-000001, update 202 on SUB-000001, teams/me
+  subs 1 gap 5. One first-pass failure while writing the tests: the
+  validate-when-closed test expected preview 2 with a text-only dossier —
+  the pre-submit checker correctly previewed 0 (no-image); fixed by using
+  the image-bearing test PDF, not by touching the checker.
+- Checks — live: NOT DONE — BLOCKED. The InstaBox host is gone:
+  `instabox.py list-machines` shows only `android-pro-trials` (suspended);
+  `get-machine m_agrd7dvj6auhaci2tzmh7xogfa` → "machine not found";
+  the public URL returns 404. The connector lists machines "in any state
+  except deleted", so dailystand-test was deleted (not suspended). The live
+  sim, its SQLite DB (last known: score 30, 4 subs), the MCP service, the
+  operator token and the bootstrap key went with it; there is no restore
+  command in the instabox helper. No replacement machine was created — that
+  is new infrastructure with a new public URL and a fresh (empty) DB, and
+  needs Rizky's decision. The code + tests + repo push below are done; the
+  live redeploy and the live window-close must wait for a host.
+- Known gap (not fixed here, out of scope): the evidence-jobs pipeline
+  chains into `enqueueSubmit` directly, bypassing the HTTP intake gate — a
+  pipeline-chained submit could still enqueue while the window is closed.
+  Fix would be a window check inside `enqueueSubmit` or in the pipeline
+  worker; separate change.
+- NOT fixed here (still open): claims-file collision for byte-identical
+  dossiers (stress test §8.2).
