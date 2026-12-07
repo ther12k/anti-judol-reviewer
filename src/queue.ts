@@ -151,6 +151,25 @@ export function validatePackage(pkg: PackageFiles, combined: boolean): Validatio
   return { ok: errors.length === 0, errors, warnings, claims, dossierPages, dossierPageCount, nominalPoints };
 }
 
+// --- Window gate (change #6 closed the HTTP intake; change #8 closes every
+// enqueue path): the submission window is a setting, not just a label. HTTP
+// intake, the evidence-jobs pipeline chain, and MCP ajr_submit_report all
+// funnel through enqueueSubmit — the single choke point — which throws
+// WindowClosedError when the window is closed, before writing any file or
+// queue row.
+export const WINDOW_CLOSED_MESSAGE =
+  "Jendela submit sudah ditutup — sim tidak lagi menerima submisi baru.";
+export class WindowClosedError extends Error {
+  code = "window_closed";
+  constructor() {
+    super(WINDOW_CLOSED_MESSAGE);
+    this.name = "WindowClosedError";
+  }
+}
+export function isWindowOpen(ctx: Ctx): boolean {
+  return getSetting(ctx, "window_open", "true") !== "false";
+}
+
 // --- Pre-flight evidence-quality checks (design § Validation) ---
 export function preflightChecks(
   ctx: Ctx,
@@ -234,6 +253,7 @@ export function gapWaitSeconds(ctx: Ctx, teamId: string): number {
 }
 
 export function enqueueSubmit(ctx: Ctx, pkg: PackageFiles, teamId: string, combined: boolean, isUpdate: boolean, existingSubmissionId?: string): QueueReceipt {
+  if (!isWindowOpen(ctx)) throw new WindowClosedError();
   mkdirSync(ctx.filesDir, { recursive: true });
   const hash = createHash("sha256").update(pkg.dossierBuf).digest("hex").slice(0, 16);
   const claimsPath = join(ctx.filesDir, `${hash}-claims.json`);
@@ -547,17 +567,37 @@ export function buildPackageFromVerification(v: VerifyResult, teamId: string): {
 async function processPipelineJob(ctx: Ctx, job: Record<string, unknown>) {
   const payload = JSON.parse(String(job.payload_json)) as { seed: string; candidateId?: string };
   const teamId = String(job.team_id);
+  const jobId = String(job.id);
+  // Closed-window failure, in one place: the pipeline job FAILED with the
+  // window reason, the evidence job failed too, and an audit row records it.
+  // Nothing is enqueued, no gap is spent, no score changes.
+  const failWindowClosed = () => {
+    ctx.db.query("UPDATE queue_jobs SET status = 'FAILED', error_json = ?, updated_at = ? WHERE id = ?").run(
+      JSON.stringify({ errors: [WINDOW_CLOSED_MESSAGE], code: "window_closed" }), nowIso(), jobId,
+    );
+    ctx.db.query("UPDATE evidence_jobs SET status = 'failed', result_json = ? WHERE id = ?").run(
+      JSON.stringify({ error: WINDOW_CLOSED_MESSAGE, code: "window_closed" }), jobId,
+    );
+    audit(ctx, "system", "pipeline.window_closed", "queue_job", jobId, { seed: payload.seed });
+  };
+  // Check FIRST — before the external verify fetch and before the evidence
+  // job is marked done, so a closed window fails fast and cleanly.
+  if (!isWindowOpen(ctx)) {
+    failWindowClosed();
+    return;
+  }
   try {
     const v = await verifySeed(payload.seed);
     const { claims, pages } = buildPackageFromVerification(v, teamId);
     const claimsBuf = Buffer.from(JSON.stringify(claims, null, 2));
     const dossierBuf = buildDossierPdf(pages, `Hackathon 303 -- Dossier ${payload.seed} -- SIMULASI`);
-    const jobId = String(job.id);
     ctx.db.query("UPDATE evidence_jobs SET status = 'done', result_json = ? WHERE id = ?").run(
       JSON.stringify({ verify: v, claims: claims.claims.map((c) => c.item_code) }),
       jobId,
     );
     // Chain into the submit queue (same path as a manual upload).
+    // enqueueSubmit is the backstop: if the window closed mid-verify it
+    // throws WindowClosedError, caught below.
     const receipt = enqueueSubmit(
       ctx,
       { claimsBuf, dossierBuf, claimsName: "claims.json", dossierName: "dossier.pdf" },
@@ -569,6 +609,10 @@ async function processPipelineJob(ctx: Ctx, job: Record<string, unknown>) {
     ctx.db.query("UPDATE queue_jobs SET status = 'DONE', updated_at = ? WHERE id = ?").run(nowIso(), jobId);
     audit(ctx, "system", "pipeline.completed", "queue_job", jobId, { seed: payload.seed, chainedQueue: receipt.queue_id });
   } catch (e) {
+    if (e instanceof WindowClosedError) {
+      failWindowClosed();
+      return;
+    }
     ctx.db.query("UPDATE queue_jobs SET status = 'FAILED', error_json = ?, updated_at = ? WHERE id = ?").run(
       JSON.stringify({ errors: [String(e)] }), nowIso(), String(job.id),
     );

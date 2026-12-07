@@ -12256,7 +12256,7 @@ function emailAllowed(cfg, email) {
 }
 
 // src/queue.ts
-import { createHash as createHash2 } from "crypto";
+import { createHash as createHash3 } from "crypto";
 import { mkdirSync, writeFileSync, readFileSync } from "fs";
 import { join } from "path";
 
@@ -12457,7 +12457,486 @@ function extractPdfPages(buf) {
     pageCount = texts.length;
   return { pages: texts, pageCount };
 }
+function balancedDict(s, start) {
+  if (s.slice(start, start + 2) !== "<<")
+    return null;
+  let depth = 0;
+  let i = start;
+  while (i < s.length - 1) {
+    if (s[i] === "<" && s[i + 1] === "<") {
+      depth++;
+      i += 2;
+      continue;
+    }
+    if (s[i] === ">" && s[i + 1] === ">") {
+      depth--;
+      i += 2;
+      if (depth === 0)
+        return s.slice(start, i);
+      continue;
+    }
+    i++;
+  }
+  return null;
+}
+function dictAfterKey(body, key) {
+  const idx = body.indexOf(key);
+  if (idx < 0)
+    return null;
+  let i = idx + key.length;
+  while (i < body.length && /\s/.test(body[i]))
+    i++;
+  if (body.slice(i, i + 2) === "<<")
+    return balancedDict(body, i);
+  return null;
+}
+function refAfterKey(body, key) {
+  const idx = body.indexOf(key);
+  if (idx < 0)
+    return null;
+  const m = body.slice(idx + key.length).match(/^\s*(\d+)\s+\d+\s+R/);
+  return m ? parseInt(m[1], 10) : null;
+}
+function xobjectRefs(resourcesDict, objects) {
+  const refs = [];
+  const idx = resourcesDict.indexOf("/XObject");
+  if (idx < 0)
+    return refs;
+  let i = idx + "/XObject".length;
+  while (i < resourcesDict.length && /\s/.test(resourcesDict[i]))
+    i++;
+  let dict = null;
+  if (resourcesDict.slice(i, i + 2) === "<<") {
+    dict = balancedDict(resourcesDict, i);
+  } else {
+    const ref = resourcesDict.slice(i).match(/^(\d+)\s+\d+\s+R/);
+    if (ref)
+      dict = objects.get(parseInt(ref[1], 10)) ?? null;
+  }
+  if (!dict)
+    return refs;
+  const refRe = /(\d+)\s+\d+\s+R/g;
+  let m;
+  while (m = refRe.exec(dict))
+    refs.push(parseInt(m[1], 10));
+  return refs;
+}
+function resourcesDictForPage(pageBody, objects) {
+  const own = dictAfterKey(pageBody, "/Resources");
+  if (own)
+    return own;
+  const ownRef = refAfterKey(pageBody, "/Resources");
+  if (ownRef) {
+    const d = objects.get(ownRef);
+    if (d)
+      return d;
+  }
+  const parentRef = refAfterKey(pageBody, "/Parent");
+  if (parentRef) {
+    const parent = objects.get(parentRef);
+    if (parent) {
+      const inh = dictAfterKey(parent, "/Resources");
+      if (inh)
+        return inh;
+      const inhRef = refAfterKey(parent, "/Resources");
+      if (inhRef)
+        return objects.get(inhRef) ?? null;
+    }
+  }
+  return null;
+}
+function xobjectHasImage(ref, objects, depth) {
+  const dict = objects.get(ref);
+  if (!dict)
+    return false;
+  if (/\/Subtype\s*\/Image\b/.test(dict))
+    return true;
+  if (depth <= 0)
+    return false;
+  if (!/\/Subtype\s*\/Form\b/.test(dict))
+    return false;
+  const res = dictAfterKey(dict, "/Resources") ?? (() => {
+    const r = refAfterKey(dict, "/Resources");
+    return r ? objects.get(r) ?? null : null;
+  })();
+  if (!res)
+    return false;
+  return xobjectRefs(res, objects).some((r) => xobjectHasImage(r, objects, depth - 1));
+}
+function pageImageMap(buf) {
+  const raw = buf.toString("latin1");
+  const objects = new Map;
+  const headerRe = /(\d+)\s+\d+\s+obj/g;
+  let hm;
+  while (hm = headerRe.exec(raw)) {
+    const num = parseInt(hm[1], 10);
+    const start = hm.index + hm[0].length;
+    const endStream = raw.indexOf("stream", start);
+    const endObj = raw.indexOf("endobj", start);
+    const end = endStream >= 0 && (endObj < 0 || endStream < endObj) ? endStream : endObj;
+    if (end < 0)
+      continue;
+    objects.set(num, raw.slice(start, end));
+  }
+  const pageObjRe = /(\d+)\s+(\d+)\s+obj((?:(?!endobj)[\s\S])*?)\/Type\s*\/Page(?!s)((?:(?!endobj)[\s\S])*?)endobj/g;
+  const pageBodies = [];
+  let pm;
+  while (pm = pageObjRe.exec(raw))
+    pageBodies.push(pm[3] + pm[4]);
+  let pageCount = 0;
+  const countRe = /\/Type\s*\/Pages[^>]*?\/Count\s+(\d+)/g;
+  let cm;
+  while (cm = countRe.exec(raw))
+    pageCount = Math.max(pageCount, parseInt(cm[1], 10));
+  if (pageCount === 0)
+    pageCount = pageBodies.length;
+  const pageHasImage = pageBodies.map((body) => {
+    const res = resourcesDictForPage(body, objects);
+    if (!res)
+      return false;
+    return xobjectRefs(res, objects).some((r) => xobjectHasImage(r, objects, 1));
+  });
+  return { parseOk: pageBodies.length > 0, pageHasImage, pageCount };
+}
 if (false) {}
+
+// src/validate.ts
+import { createHash as createHash2 } from "crypto";
+
+// src/registry.ts
+var REGISTRY = {
+  EVID_BASIC: { code: "EVID_BASIC", points: 1, cls: "AUTO", group: "basic", what: "Domain active, timestamped screenshot, summary" },
+  EVID_ACTIVE: { code: "EVID_ACTIVE", points: 1, cls: "AUTO", group: "basic", what: "Liveness at check time: headers, IP, ASN, archive permalink \u2014 visibly, on the cited page" },
+  EVID_KEYWORD: { code: "EVID_KEYWORD", points: 1, cls: "AUTO", group: "basic", what: "Gambling elements: keywords, RTP, deposit/withdraw, bonus, markets" },
+  EVID_FINGERPRINT: { code: "EVID_FINGERPRINT", points: 1, cls: "AUTO", group: "basic", what: "Framework, theme or vendor, hosting, registrar, CDN \u2014 visibly, on the cited page" },
+  LINK_ALT: { code: "LINK_ALT", points: 2, cls: "AUTO", group: "basic", what: "An alternative-link page with at least 2 live mirrors" },
+  KLASTER_SIG1: { code: "KLASTER_SIG1", points: 1, cls: "AUTO", group: "cluster", what: "One cluster signal" },
+  KLASTER_SIG2: { code: "KLASTER_SIG2", points: 2, cls: "AUTO", group: "cluster", what: "At least 2 signals from 2 independent classes" },
+  KLASTER_3: { code: "KLASTER_3", points: 3, cls: "AUTO", group: "cluster", what: "At least 3 domains, 2 signal classes, clean deduplication" },
+  KLASTER_10: { code: "KLASTER_10", points: 3, cls: "AUTO", group: "cluster", what: "At least 10 verified domains in the cluster" },
+  KLASTER_DOSSIER: { code: "KLASTER_DOSSIER", points: 3, cls: "SEMI", group: "cluster", what: "Domain-rotation timeline, network map, complete archive" },
+  LEGAL_INCONSISTENT: { code: "LEGAL_INCONSISTENT", points: 3, cls: "SEMI", group: "money", what: "A licence or entity claim proven inconsistent" },
+  ADS_NETWORK: { code: "ADS_NETWORK", points: 3, cls: "AUTO", group: "money", what: "An ad network, AdSense or Meta ad integration, live and executed" },
+  ADS_REDIRECT: { code: "ADS_REDIRECT", points: 3, cls: "AUTO", group: "money", what: "An ad redirect chain to a mirror, maximum 5 hops" },
+  ADS_AUDIT: { code: "ADS_AUDIT", points: 3, cls: "AUTO", group: "money", what: "A complete tracker audit: analytics, tag manager, pixel, affiliate, sponsored" },
+  ADS_STORE: { code: "ADS_STORE", points: 3, cls: "AUTO", group: "money", what: "An APK or Play Store listing; a direct APK with package, version, size and hash counts" },
+  PAY_BANK: { code: "PAY_BANK", points: 4, cls: "SEMI", group: "money", what: "A deposit account shown publicly: bank, number, holder name" },
+  PAY_EWALLET: { code: "PAY_EWALLET", points: 4, cls: "SEMI", group: "money", what: "An e-wallet deposit target and holder name, shown publicly" },
+  PAY_QRIS: { code: "PAY_QRIS", points: 4, cls: "SEMI", group: "money", what: "A QRIS merchant name or NMID, shown publicly" },
+  PAY_VA: { code: "PAY_VA", points: 4, cls: "AUTO", group: "money", what: "A virtual-account prefix that identifies the payment gateway" },
+  PAY_MAP: { code: "PAY_MAP", points: 4, cls: "SEMI", group: "money", what: "A complete payment map: instruments, gateway, minimums, hours" },
+  PAY_DOSSIER: { code: "PAY_DOSSIER", points: 4, cls: "JURI", group: "money", what: "A payment package ready to send to a gateway or bank" },
+  ACT_TICKET: { code: "ACT_TICKET", points: 3, cls: "SEMI", group: "action", what: "An abuse report filed, with a ticket number in ref_id" },
+  ACT_ADUAN: { code: "ACT_ADUAN", points: 3, cls: "SEMI", group: "action", what: "A Komdigi / TrustPositif complaint filed, with its number" },
+  ACT_ACK: { code: "ACT_ACK", points: 4, cls: "SEMI", group: "action", what: "An official reply from an abuse desk" },
+  ACT_AD: { code: "ACT_AD", points: 5, cls: "JURI", group: "action", what: "An ad removed, an app removed, or a gateway suspension" },
+  ACT_NXDOMAIN: { code: "ACT_NXDOMAIN", points: 5, cls: "AUTO", group: "action", what: "The domain is NXDOMAIN or permanently 5xx after action" },
+  ACT_BLOCK: { code: "ACT_BLOCK", points: 5, cls: "AUTO", group: "action", what: "A verified block from an Indonesian network" },
+  ACT_MULTIRAIL: { code: "ACT_MULTIRAIL", points: 5, cls: "SEMI", group: "action", what: "At least 2 action rails active at once" },
+  ACT_FULL: { code: "ACT_FULL", points: 5, cls: "JURI", group: "action", what: "Cluster of 10+, a payment rail, 2+ takedowns, a reproducible dossier" }
+};
+var BASIC_GROUP = ["EVID_BASIC", "EVID_ACTIVE", "EVID_FINGERPRINT", "EVID_KEYWORD", "LINK_ALT"];
+var BASIC_CAP = 8;
+var CLUSTER_CAP = 20;
+var CLUSTER_FULL_UNTIL = 4;
+var SUBMISSION_FULL_UNTIL = 60;
+var CONFIRMATION_RATE = 0.1;
+var CONFIRMATION_CAP = 5;
+var FALSE_FINDING_PENALTY = 2;
+var GAP_SECONDS = parseInt(process.env.SIM_GAP_SECONDS ?? "5", 10);
+var FRESHNESS_HOURS = 24;
+var MAX_CLAIMS = 40;
+var MAX_CLAIMS_BYTES = 64 * 1024;
+var MAX_DOSSIER_BYTES = 25 * 1024 * 1024;
+var MAX_UPDATES = 5;
+var PROVIDER_PATTERNS = [
+  { provider: "GoDaddy", pattern: /^DCU\d{6,}$/, counts: true, note: "GoDaddy abuse ticket (DCU\u2026)" },
+  { provider: "Cloudflare", pattern: /^CF-[A-Za-z0-9-]{6,}$/, counts: true, note: "Cloudflare abuse ticket" },
+  { provider: "Vercel", pattern: /^VRC-[A-Za-z0-9-]{6,}$/, counts: false, note: "Vercel abuse-email case \u2014 did NOT count live" }
+];
+function providerForTicket(refId) {
+  for (const p of PROVIDER_PATTERNS) {
+    if (p.pattern.test(refId))
+      return { provider: p.provider, counts: p.counts, note: p.note };
+  }
+  return null;
+}
+var TIER1_PHRASES = [
+  "slot gacor",
+  "judi online",
+  "situs judi",
+  "situs togel",
+  "bandar togel",
+  "toto slot",
+  "rtp slot gacor",
+  "slot online terpercaya",
+  "bandar toto"
+];
+
+// src/scoring.ts
+function roundHalfUp1(n) {
+  return Math.round(n * 10 + 0.000000001) / 10;
+}
+function scoreSubmission(input) {
+  const steps = [];
+  const trace = input.claims.map((c) => ({
+    item_code: c.item_code,
+    registry_points: REGISTRY[c.item_code]?.points ?? 0,
+    verdict_in: c.verdict,
+    verdict_out: c.verdict,
+    counted_points: 0,
+    reason: c.score_reason ?? ""
+  }));
+  const byCode = (code) => trace.find((t) => t.item_code === code);
+  const seenCodes = new Set;
+  for (const t of trace) {
+    if (!REGISTRY[t.item_code]) {
+      t.verdict_out = "TIDAK DIHITUNG";
+      t.reason = "not in portal item list";
+      continue;
+    }
+    if (seenCodes.has(t.item_code)) {
+      t.verdict_out = "TIDAK DIHITUNG";
+      t.reason = "duplicate \u2014 only the first claim per code counts";
+    } else {
+      seenCodes.add(t.item_code);
+    }
+  }
+  let eligible = trace.filter((t) => t.verdict_out === "DIHITUNG");
+  for (const t of trace) {
+    if (t.verdict_in === "DITAHAN") {
+      t.counted_points = 0;
+      if (!t.reason)
+        t.reason = "DITAHAN \u2014 ditahan untuk peninjauan komite; 0 sementara, tidak masuk cap/gate/pengali.";
+    } else if (t.verdict_in === "TIDAK VALID") {
+      t.counted_points = 0;
+      if (!t.reason)
+        t.reason = "TIDAK VALID \u2014 0.";
+    }
+  }
+  const actClaims = eligible.filter((t) => REGISTRY[t.item_code]?.group === "action");
+  if (actClaims.length > 1) {
+    const best = [...actClaims].sort((a, b) => b.registry_points - a.registry_points)[0];
+    for (const t of actClaims) {
+      if (t !== best) {
+        t.verdict_out = "TIDAK DIHITUNG";
+        t.reason = `Milestone aksi: hanya ${best.item_code} (${best.registry_points} poin) yang dihitung; klaim ini digantikan.`;
+      }
+    }
+    eligible = trace.filter((t) => t.verdict_out === "DIHITUNG");
+  }
+  const hasOtherLow = (t) => eligible.some((o) => o !== t && o.registry_points >= 1 && o.registry_points <= 4);
+  const hasAuto = eligible.some((o) => REGISTRY[o.item_code]?.cls === "AUTO");
+  for (const t of [...eligible]) {
+    if (t.registry_points === 5 && !hasOtherLow(t)) {
+      t.verdict_out = "TIDAK DIHITUNG";
+      t.reason = "Gate: klaim 5 poin butuh minimal satu klaim lain 1\u20134 poin dalam submisi yang sama.";
+    } else if (REGISTRY[t.item_code]?.cls === "JURI" && !hasAuto) {
+      t.verdict_out = "TIDAK DIHITUNG";
+      t.reason = "Gate: klaim JURI butuh minimal satu klaim AUTO dalam submisi yang sama.";
+    }
+  }
+  eligible = trace.filter((t) => t.verdict_out === "DIHITUNG");
+  let basicRunning = 0;
+  let basicTotal = 0;
+  for (const t of eligible) {
+    if (!BASIC_GROUP.includes(t.item_code))
+      continue;
+    if (basicRunning + t.registry_points > BASIC_CAP) {
+      t.verdict_out = "TIDAK DIHITUNG";
+      t.reason = `Cap info dasar: grup info dasar situs paling banyak ${BASIC_CAP} poin per submisi.`;
+    } else {
+      basicRunning += t.registry_points;
+    }
+  }
+  basicTotal = basicRunning;
+  eligible = trace.filter((t) => t.verdict_out === "DIHITUNG");
+  steps.push(`basic=${basicTotal} (cap ${BASIC_CAP})`);
+  const raw = eligible.reduce((s, t) => s + t.registry_points, 0);
+  steps.push(`raw=${raw}`);
+  const hasClusterClaim = eligible.some((t) => REGISTRY[t.item_code]?.group === "cluster");
+  let clusterPart = hasClusterClaim ? raw : 0;
+  let clusterPartAfterCap = clusterPart;
+  if (hasClusterClaim && clusterPart > input.clusterCapRemaining) {
+    clusterPartAfterCap = input.clusterCapRemaining;
+    let cut = clusterPart - clusterPartAfterCap;
+    for (let i = trace.length - 1;i >= 0 && cut > 0; i--) {
+      const t = trace[i];
+      if (t.verdict_out !== "DIHITUNG")
+        continue;
+      t.verdict_out = "TIDAK DIHITUNG";
+      t.reason = `Cap klaster: poin untuk satu klaster dibatasi ${CLUSTER_CAP} per tim; kelebihan ${cut} poin dipotong di sini.`;
+      cut -= t.registry_points;
+    }
+    eligible = trace.filter((t) => t.verdict_out === "DIHITUNG");
+  }
+  const nonClusterPart = raw - clusterPart;
+  steps.push(`clusterPart=${clusterPart} -> after cap ${clusterPartAfterCap} (headroom ${input.clusterCapRemaining})`);
+  let credited = clusterPartAfterCap + nonClusterPart;
+  if (hasClusterClaim && !input.isFirstReporter) {
+    const conf = Math.min(clusterPartAfterCap * CONFIRMATION_RATE, CONFIRMATION_CAP);
+    credited = conf + nonClusterPart;
+    steps.push(`confirmation credit: cluster part ${clusterPartAfterCap} x ${CONFIRMATION_RATE} (cap ${CONFIRMATION_CAP}) = ${conf}`);
+  }
+  const clusterFactor = !hasClusterClaim ? 1 : input.clusterIndex >= 1 && input.clusterIndex <= CLUSTER_FULL_UNTIL ? 1 : 0.5;
+  const submissionFactor = input.submissionIndex >= 1 && input.submissionIndex <= SUBMISSION_FULL_UNTIL ? 1 : 0.5;
+  const combinedFactor = input.stackDiscounts ? clusterFactor * submissionFactor : Math.min(clusterFactor, submissionFactor);
+  let ordered = credited * combinedFactor;
+  steps.push(`factors: cluster x${clusterFactor} (cluster #${input.clusterIndex || "\u2014"}), submission x${submissionFactor} (#${input.submissionIndex}), stack=${input.stackDiscounts} -> combined x${combinedFactor}`);
+  const penalty = FALSE_FINDING_PENALTY * input.confirmedFalse;
+  ordered -= penalty;
+  const final = roundHalfUp1(ordered);
+  for (const t of trace) {
+    if (t.verdict_out === "DIHITUNG") {
+      t.counted_points = t.registry_points;
+      if (!t.reason)
+        t.reason = "DIHITUNG.";
+    } else {
+      t.counted_points = 0;
+      if (!t.reason)
+        t.reason = t.verdict_out === "TIDAK VALID" ? "TIDAK VALID \u2014 0." : "TIDAK DIHITUNG \u2014 0.";
+    }
+  }
+  return {
+    final,
+    basicTotal,
+    raw,
+    clusterPart,
+    clusterPartAfterCap,
+    credited,
+    clusterFactor,
+    submissionFactor,
+    penalty,
+    trace,
+    steps
+  };
+}
+
+// src/validate.ts
+var DUPLICATE_REASON = "duplicate \u2014 only the first claim per code counts";
+var UNKNOWN_CODE_REASON = "not in portal item list";
+var CANNOT_VERIFY_REASON = "Gambar di halaman bukti tidak bisa diverifikasi (PDF tidak bisa dipindai) \u2014 item ini dikeluarkan dari preview, bukan 0.";
+var NO_IMAGE_REASON = (page) => `Halaman ${page} tidak memuat gambar/screenshot \u2014 item ini 0 (portal: tiap halaman bukti wajib ada gambar).`;
+var JURI_HELD_REASON = "Item JURI \u2014 ditahan untuk peninjauan komite (tidak pernah difinalisasi otomatis).";
+function deriveClusterId(seedDomain, signalClasses) {
+  const h = createHash2("sha256").update([seedDomain, ...[...signalClasses].sort()].join("|")).digest("hex").slice(0, 8);
+  return `CL-${h}`;
+}
+function previewContext(ctx, teamId, claims) {
+  const hasClusterClaim = claims.claims.some((c) => REGISTRY[c.item_code]?.group === "cluster");
+  let isFirstReporter = true;
+  let clusterIndex = 0;
+  let capRemaining = 20;
+  if (hasClusterClaim) {
+    const clusterId = deriveClusterId(claims.seed_domain, ["seed"]);
+    const other = ctx.db.query("SELECT team_id FROM cluster_members WHERE cluster_id = ?").get(clusterId);
+    isFirstReporter = !other || other.team_id === teamId;
+    const teamsClusters = ctx.db.query("SELECT DISTINCT cluster_id FROM submissions WHERE team_id = ? AND cluster_id IS NOT NULL").all(teamId);
+    clusterIndex = teamsClusters.findIndex((r) => r.cluster_id === clusterId) + 1 || teamsClusters.length + 1;
+    capRemaining = clusterCapRemaining(ctx, teamId, clusterId);
+  }
+  return {
+    isFirstReporter,
+    clusterIndex,
+    submissionIndex: teamSubmissionCount(ctx, teamId) + 1,
+    clusterCapRemaining: capRemaining,
+    stackDiscounts: getSetting(ctx, "stack_discounts", "false") === "true"
+  };
+}
+function previewSubmission(claims, dossierBuf, context) {
+  const images = pageImageMap(dossierBuf);
+  const seen = new Set;
+  const scoreClaims = [];
+  const items = [];
+  for (const c of claims.claims) {
+    const def = REGISTRY[c.item_code];
+    const base = {
+      item_code: c.item_code,
+      evidence_page: c.evidence_page,
+      status: "counted",
+      registry_points: def?.points ?? 0,
+      preview_points: null,
+      reason: ""
+    };
+    if (!def) {
+      base.status = "unknown-code";
+      base.reason = UNKNOWN_CODE_REASON;
+      scoreClaims.push({ item_code: c.item_code, verdict: "TIDAK VALID" });
+      items.push(base);
+      continue;
+    }
+    if (seen.has(c.item_code)) {
+      base.status = "duplicate";
+      base.reason = DUPLICATE_REASON;
+      scoreClaims.push({ item_code: c.item_code, verdict: "TIDAK DIHITUNG" });
+      items.push(base);
+      continue;
+    }
+    seen.add(c.item_code);
+    if (!images.parseOk) {
+      base.status = "cannot-verify";
+      base.reason = CANNOT_VERIFY_REASON;
+      scoreClaims.push({ item_code: c.item_code, verdict: "DITAHAN" });
+      items.push(base);
+      continue;
+    }
+    if (!images.pageHasImage[c.evidence_page - 1]) {
+      base.status = "no-image";
+      base.reason = NO_IMAGE_REASON(c.evidence_page);
+      scoreClaims.push({ item_code: c.item_code, verdict: "TIDAK VALID", score_reason: base.reason });
+      items.push(base);
+      continue;
+    }
+    if (def.cls === "JURI") {
+      base.status = "held";
+      base.reason = JURI_HELD_REASON;
+      scoreClaims.push({ item_code: c.item_code, verdict: "DITAHAN" });
+      items.push(base);
+      continue;
+    }
+    base.status = "counted";
+    base.reason = "DIHITUNG.";
+    scoreClaims.push({ item_code: c.item_code, verdict: "DIHITUNG" });
+    items.push(base);
+  }
+  const result = scoreSubmission({
+    claims: scoreClaims,
+    isFirstReporter: context.isFirstReporter,
+    clusterIndex: context.clusterIndex,
+    submissionIndex: context.submissionIndex,
+    clusterCapRemaining: context.clusterCapRemaining,
+    stackDiscounts: context.stackDiscounts,
+    confirmedFalse: 0
+  });
+  result.trace.forEach((t, i) => {
+    const item = items[i];
+    item.preview_points = t.counted_points;
+    if (item.status === "counted") {
+      if (t.verdict_out === "DIHITUNG" && t.counted_points > 0) {
+        item.reason = "DIHITUNG.";
+      } else if (t.counted_points === 0) {
+        item.status = "cut";
+        item.reason = t.reason || "TIDAK DIHITUNG \u2014 0.";
+      }
+    }
+  });
+  const distinctCodes = new Set(claims.claims.filter((c) => REGISTRY[c.item_code]).map((c) => c.item_code)).size;
+  const countedNominal = items.filter((it) => it.status === "counted" || it.status === "cut").reduce((s, it) => s + it.registry_points, 0);
+  const cannotVerifyCount = items.filter((it) => it.status === "cannot-verify").length;
+  return {
+    preview_score: result.final,
+    preview_score_note: "Perkiraan sementara sebelum judging \u2014 JURI ditahan (0) dan skor final bisa berbeda setelah judging." + (cannotVerifyCount > 0 ? ` ${cannotVerifyCount} item dikeluarkan dari preview karena gambarnya tidak bisa diverifikasi.` : ""),
+    items,
+    distinct_codes: distinctCodes,
+    counted_points_nominal: countedNominal,
+    image_check: {
+      parse_ok: images.parseOk,
+      pages_with_image: images.pageHasImage.map((has, i) => has ? i + 1 : -1).filter((n) => n > 0),
+      page_count: images.pageCount
+    },
+    cannot_verify_count: cannotVerifyCount
+  };
+}
 
 // src/pdfgen.ts
 function sanitize(s) {
@@ -12565,77 +13044,6 @@ ${xrefPos}
 %%EOF`;
   return Buffer.from(pdf, "latin1");
 }
-
-// src/registry.ts
-var REGISTRY = {
-  EVID_BASIC: { code: "EVID_BASIC", points: 1, cls: "AUTO", group: "basic", what: "Domain active, timestamped screenshot, summary" },
-  EVID_ACTIVE: { code: "EVID_ACTIVE", points: 1, cls: "AUTO", group: "basic", what: "Liveness at check time: headers, IP, ASN, archive permalink \u2014 visibly, on the cited page" },
-  EVID_KEYWORD: { code: "EVID_KEYWORD", points: 1, cls: "AUTO", group: "basic", what: "Gambling elements: keywords, RTP, deposit/withdraw, bonus, markets" },
-  EVID_FINGERPRINT: { code: "EVID_FINGERPRINT", points: 1, cls: "AUTO", group: "basic", what: "Framework, theme or vendor, hosting, registrar, CDN \u2014 visibly, on the cited page" },
-  LINK_ALT: { code: "LINK_ALT", points: 2, cls: "AUTO", group: "basic", what: "An alternative-link page with at least 2 live mirrors" },
-  KLASTER_SIG1: { code: "KLASTER_SIG1", points: 1, cls: "AUTO", group: "cluster", what: "One cluster signal" },
-  KLASTER_SIG2: { code: "KLASTER_SIG2", points: 2, cls: "AUTO", group: "cluster", what: "At least 2 signals from 2 independent classes" },
-  KLASTER_3: { code: "KLASTER_3", points: 3, cls: "AUTO", group: "cluster", what: "At least 3 domains, 2 signal classes, clean deduplication" },
-  KLASTER_10: { code: "KLASTER_10", points: 3, cls: "AUTO", group: "cluster", what: "At least 10 verified domains in the cluster" },
-  KLASTER_DOSSIER: { code: "KLASTER_DOSSIER", points: 3, cls: "SEMI", group: "cluster", what: "Domain-rotation timeline, network map, complete archive" },
-  LEGAL_CLAIM: { code: "LEGAL_CLAIM", points: 2, cls: "AUTO", group: "basic", what: "The site's own licence claim, terms, 18+ badge or official contact" },
-  LEGAL_INCONSISTENT: { code: "LEGAL_INCONSISTENT", points: 3, cls: "SEMI", group: "money", what: "A licence or entity claim proven inconsistent" },
-  ADS_NETWORK: { code: "ADS_NETWORK", points: 3, cls: "AUTO", group: "money", what: "An ad network, AdSense or Meta ad integration, live and executed" },
-  ADS_REDIRECT: { code: "ADS_REDIRECT", points: 3, cls: "AUTO", group: "money", what: "An ad redirect chain to a mirror, maximum 5 hops" },
-  ADS_AUDIT: { code: "ADS_AUDIT", points: 3, cls: "AUTO", group: "money", what: "A complete tracker audit: analytics, tag manager, pixel, affiliate, sponsored" },
-  ADS_STORE: { code: "ADS_STORE", points: 3, cls: "AUTO", group: "money", what: "An APK or Play Store listing; a direct APK with package, version, size and hash counts" },
-  PAY_BANK: { code: "PAY_BANK", points: 4, cls: "SEMI", group: "money", what: "A deposit account shown publicly: bank, number, holder name" },
-  PAY_EWALLET: { code: "PAY_EWALLET", points: 4, cls: "SEMI", group: "money", what: "An e-wallet deposit target and holder name, shown publicly" },
-  PAY_QRIS: { code: "PAY_QRIS", points: 4, cls: "SEMI", group: "money", what: "A QRIS merchant name or NMID, shown publicly" },
-  PAY_VA: { code: "PAY_VA", points: 4, cls: "AUTO", group: "money", what: "A virtual-account prefix that identifies the payment gateway" },
-  PAY_MAP: { code: "PAY_MAP", points: 4, cls: "SEMI", group: "money", what: "A complete payment map: instruments, gateway, minimums, hours" },
-  PAY_DOSSIER: { code: "PAY_DOSSIER", points: 4, cls: "JURI", group: "money", what: "A payment package ready to send to a gateway or bank" },
-  ACT_TICKET: { code: "ACT_TICKET", points: 3, cls: "SEMI", group: "action", what: "An abuse report filed, with a ticket number in ref_id" },
-  ACT_ADUAN: { code: "ACT_ADUAN", points: 3, cls: "SEMI", group: "action", what: "A Komdigi / TrustPositif complaint filed, with its number" },
-  ACT_ACK: { code: "ACT_ACK", points: 4, cls: "SEMI", group: "action", what: "An official reply from an abuse desk" },
-  ACT_AD: { code: "ACT_AD", points: 5, cls: "JURI", group: "action", what: "An ad removed, an app removed, or a gateway suspension" },
-  ACT_NXDOMAIN: { code: "ACT_NXDOMAIN", points: 5, cls: "AUTO", group: "action", what: "The domain is NXDOMAIN or permanently 5xx after action" },
-  ACT_BLOCK: { code: "ACT_BLOCK", points: 5, cls: "AUTO", group: "action", what: "A verified block from an Indonesian network" },
-  ACT_MULTIRAIL: { code: "ACT_MULTIRAIL", points: 5, cls: "SEMI", group: "action", what: "At least 2 action rails active at once" },
-  ACT_FULL: { code: "ACT_FULL", points: 5, cls: "JURI", group: "action", what: "Cluster of 10+, a payment rail, 2+ takedowns, a reproducible dossier" }
-};
-var BASIC_GROUP = ["EVID_BASIC", "EVID_ACTIVE", "EVID_FINGERPRINT", "EVID_KEYWORD", "LEGAL_CLAIM", "LINK_ALT"];
-var BASIC_CAP = 8;
-var CLUSTER_CAP = 20;
-var CLUSTER_FULL_UNTIL = 4;
-var SUBMISSION_FULL_UNTIL = 60;
-var CONFIRMATION_RATE = 0.1;
-var CONFIRMATION_CAP = 5;
-var FALSE_FINDING_PENALTY = 2;
-var GAP_SECONDS = parseInt(process.env.SIM_GAP_SECONDS ?? "5", 10);
-var FRESHNESS_HOURS = 24;
-var MAX_CLAIMS = 40;
-var MAX_CLAIMS_BYTES = 64 * 1024;
-var MAX_DOSSIER_BYTES = 25 * 1024 * 1024;
-var MAX_UPDATES = 5;
-var PROVIDER_PATTERNS = [
-  { provider: "GoDaddy", pattern: /^DCU\d{6,}$/, counts: true, note: "GoDaddy abuse ticket (DCU\u2026)" },
-  { provider: "Cloudflare", pattern: /^CF-[A-Za-z0-9-]{6,}$/, counts: true, note: "Cloudflare abuse ticket" },
-  { provider: "Vercel", pattern: /^VRC-[A-Za-z0-9-]{6,}$/, counts: false, note: "Vercel abuse-email case \u2014 did NOT count live" }
-];
-function providerForTicket(refId) {
-  for (const p of PROVIDER_PATTERNS) {
-    if (p.pattern.test(refId))
-      return { provider: p.provider, counts: p.counts, note: p.note };
-  }
-  return null;
-}
-var TIER1_PHRASES = [
-  "slot gacor",
-  "judi online",
-  "situs judi",
-  "situs togel",
-  "bandar togel",
-  "toto slot",
-  "rtp slot gacor",
-  "slot online terpercaya",
-  "bandar toto"
-];
 
 // src/judge.ts
 var norm = (s) => s.toLowerCase().replace(/\s+/g, " ");
@@ -12764,12 +13172,6 @@ function judgeClaim(input) {
     }
     case "KLASTER_DOSSIER":
       return { verdict: "DITAHAN", reason: "Item SEMI \u2014 timeline rotasi domain dan peta jaringan butuh peninjauan komite." };
-    case "LEGAL_CLAIM": {
-      if (anyOf(pageText, "lisensi", "licence", "license", "terms", "18+", "pagcor", "bmm", "itech", "kontak resmi", "official contact")) {
-        return { verdict: "DIHITUNG", reason: "Klaim lisensi / syarat / kontak resmi situs terlihat di halaman yang dirujuk." };
-      }
-      return { verdict: "TIDAK VALID", reason: "Tidak ada klaim lisensi, syarat, atau kontak resmi yang terlihat di halaman yang dirujuk." };
-    }
     case "LEGAL_INCONSISTENT": {
       if (anyOf(pageText, "tidak konsisten", "inkonsisten", "palsu", "tidak terdaftar")) {
         return { verdict: "DIHITUNG", reason: "Ketidakkonsistenan klaim lisensi/entitas terbukti di halaman yang dirujuk." };
@@ -12879,129 +13281,6 @@ function judgeClaim(input) {
   }
 }
 
-// src/scoring.ts
-function roundHalfUp1(n) {
-  return Math.round(n * 10 + 0.000000001) / 10;
-}
-function scoreSubmission(input) {
-  const steps = [];
-  const trace = input.claims.map((c) => ({
-    item_code: c.item_code,
-    registry_points: REGISTRY[c.item_code]?.points ?? 0,
-    verdict_in: c.verdict,
-    verdict_out: c.verdict,
-    counted_points: 0,
-    reason: ""
-  }));
-  const byCode = (code) => trace.find((t) => t.item_code === code);
-  let eligible = trace.filter((t) => t.verdict_in === "DIHITUNG");
-  for (const t of trace) {
-    if (t.verdict_in === "DITAHAN") {
-      t.counted_points = 0;
-      t.reason = "DITAHAN \u2014 ditahan untuk peninjauan komite; 0 sementara, tidak masuk cap/gate/pengali.";
-    } else if (t.verdict_in === "TIDAK VALID") {
-      t.counted_points = 0;
-      t.reason = "TIDAK VALID \u2014 0.";
-    }
-  }
-  const actClaims = eligible.filter((t) => REGISTRY[t.item_code]?.group === "action");
-  if (actClaims.length > 1) {
-    const best = [...actClaims].sort((a, b) => b.registry_points - a.registry_points)[0];
-    for (const t of actClaims) {
-      if (t !== best) {
-        t.verdict_out = "TIDAK DIHITUNG";
-        t.reason = `Milestone aksi: hanya ${best.item_code} (${best.registry_points} poin) yang dihitung; klaim ini digantikan.`;
-      }
-    }
-    eligible = trace.filter((t) => t.verdict_out === "DIHITUNG");
-  }
-  const hasOtherLow = (t) => eligible.some((o) => o !== t && o.registry_points >= 1 && o.registry_points <= 4);
-  const hasAuto = eligible.some((o) => REGISTRY[o.item_code]?.cls === "AUTO");
-  for (const t of [...eligible]) {
-    if (t.registry_points === 5 && !hasOtherLow(t)) {
-      t.verdict_out = "TIDAK DIHITUNG";
-      t.reason = "Gate: klaim 5 poin butuh minimal satu klaim lain 1\u20134 poin dalam submisi yang sama.";
-    } else if (REGISTRY[t.item_code]?.cls === "JURI" && !hasAuto) {
-      t.verdict_out = "TIDAK DIHITUNG";
-      t.reason = "Gate: klaim JURI butuh minimal satu klaim AUTO dalam submisi yang sama.";
-    }
-  }
-  eligible = trace.filter((t) => t.verdict_out === "DIHITUNG");
-  let basicRunning = 0;
-  let basicTotal = 0;
-  for (const t of eligible) {
-    if (!BASIC_GROUP.includes(t.item_code))
-      continue;
-    if (basicRunning + t.registry_points > BASIC_CAP) {
-      t.verdict_out = "TIDAK DIHITUNG";
-      t.reason = `Cap info dasar: grup info dasar situs paling banyak ${BASIC_CAP} poin per submisi.`;
-    } else {
-      basicRunning += t.registry_points;
-    }
-  }
-  basicTotal = basicRunning;
-  eligible = trace.filter((t) => t.verdict_out === "DIHITUNG");
-  steps.push(`basic=${basicTotal} (cap ${BASIC_CAP})`);
-  const raw = eligible.reduce((s, t) => s + t.registry_points, 0);
-  steps.push(`raw=${raw}`);
-  const hasClusterClaim = eligible.some((t) => REGISTRY[t.item_code]?.group === "cluster");
-  let clusterPart = hasClusterClaim ? raw : 0;
-  let clusterPartAfterCap = clusterPart;
-  if (hasClusterClaim && clusterPart > input.clusterCapRemaining) {
-    clusterPartAfterCap = input.clusterCapRemaining;
-    let cut = clusterPart - clusterPartAfterCap;
-    for (let i = trace.length - 1;i >= 0 && cut > 0; i--) {
-      const t = trace[i];
-      if (t.verdict_out !== "DIHITUNG")
-        continue;
-      t.verdict_out = "TIDAK DIHITUNG";
-      t.reason = `Cap klaster: poin untuk satu klaster dibatasi ${CLUSTER_CAP} per tim; kelebihan ${cut} poin dipotong di sini.`;
-      cut -= t.registry_points;
-    }
-    eligible = trace.filter((t) => t.verdict_out === "DIHITUNG");
-  }
-  const nonClusterPart = raw - clusterPart;
-  steps.push(`clusterPart=${clusterPart} -> after cap ${clusterPartAfterCap} (headroom ${input.clusterCapRemaining})`);
-  let credited = clusterPartAfterCap + nonClusterPart;
-  if (hasClusterClaim && !input.isFirstReporter) {
-    const conf = Math.min(clusterPartAfterCap * CONFIRMATION_RATE, CONFIRMATION_CAP);
-    credited = conf + nonClusterPart;
-    steps.push(`confirmation credit: cluster part ${clusterPartAfterCap} x ${CONFIRMATION_RATE} (cap ${CONFIRMATION_CAP}) = ${conf}`);
-  }
-  const clusterFactor = !hasClusterClaim ? 1 : input.clusterIndex >= 1 && input.clusterIndex <= CLUSTER_FULL_UNTIL ? 1 : 0.5;
-  const submissionFactor = input.submissionIndex >= 1 && input.submissionIndex <= SUBMISSION_FULL_UNTIL ? 1 : 0.5;
-  const combinedFactor = input.stackDiscounts ? clusterFactor * submissionFactor : Math.min(clusterFactor, submissionFactor);
-  let ordered = credited * combinedFactor;
-  steps.push(`factors: cluster x${clusterFactor} (cluster #${input.clusterIndex || "\u2014"}), submission x${submissionFactor} (#${input.submissionIndex}), stack=${input.stackDiscounts} -> combined x${combinedFactor}`);
-  const penalty = FALSE_FINDING_PENALTY * input.confirmedFalse;
-  ordered -= penalty;
-  const final = roundHalfUp1(ordered);
-  for (const t of trace) {
-    if (t.verdict_out === "DIHITUNG") {
-      t.counted_points = t.registry_points;
-      if (!t.reason)
-        t.reason = "DIHITUNG.";
-    } else {
-      t.counted_points = 0;
-      if (!t.reason)
-        t.reason = t.verdict_out === "TIDAK VALID" ? "TIDAK VALID \u2014 0." : "TIDAK DIHITUNG \u2014 0.";
-    }
-  }
-  return {
-    final,
-    basicTotal,
-    raw,
-    clusterPart,
-    clusterPartAfterCap,
-    credited,
-    clusterFactor,
-    submissionFactor,
-    penalty,
-    trace,
-    steps
-  };
-}
-
 // src/queue.ts
 var SEED_RE = /^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$/;
 var CATEGORIES = ["judol", "penipuan", "ilegal_lain", "tidak_yakin"];
@@ -13080,6 +13359,18 @@ function validatePackage(pkg, combined) {
   const nominalPoints = claims?.claims?.reduce((s, c) => s + (REGISTRY[c.item_code]?.points ?? 0), 0) ?? 0;
   return { ok: errors.length === 0, errors, warnings, claims, dossierPages, dossierPageCount, nominalPoints };
 }
+var WINDOW_CLOSED_MESSAGE = "Jendela submit sudah ditutup \u2014 sim tidak lagi menerima submisi baru.";
+
+class WindowClosedError extends Error {
+  code = "window_closed";
+  constructor() {
+    super(WINDOW_CLOSED_MESSAGE);
+    this.name = "WindowClosedError";
+  }
+}
+function isWindowOpen(ctx) {
+  return getSetting(ctx, "window_open", "true") !== "false";
+}
 function preflightChecks(ctx, claims, dossierPages, teamId, existingSubmissionId) {
   const errors = [];
   const warnings = [];
@@ -13127,8 +13418,10 @@ function gapWaitSeconds(ctx, teamId) {
   return Math.max(0, Math.ceil((Date.parse(next) - Date.now()) / 1000));
 }
 function enqueueSubmit(ctx, pkg, teamId, combined, isUpdate, existingSubmissionId) {
+  if (!isWindowOpen(ctx))
+    throw new WindowClosedError;
   mkdirSync(ctx.filesDir, { recursive: true });
-  const hash = createHash2("sha256").update(pkg.dossierBuf).digest("hex").slice(0, 16);
+  const hash = createHash3("sha256").update(pkg.dossierBuf).digest("hex").slice(0, 16);
   const claimsPath = join(ctx.filesDir, `${hash}-claims.json`);
   const dossierPath = join(ctx.filesDir, `${hash}-dossier.pdf`);
   writeFileSync(claimsPath, pkg.claimsBuf);
@@ -13157,10 +13450,6 @@ function recordAiAttemptIfMissing(ctx, teamId, claims) {
   if (row)
     return;
   ctx.db.query("INSERT INTO ai_usage (id, api_key_id, team_id, model, provider, status, tokens, seed_domain, submission_id, recorded, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(newId(), "key-ther12k-netra", teamId, aiUsed.slice(0, 120), "recorded", "success", 0, claims.seed_domain, null, 1, nowIso());
-}
-function deriveClusterId(seedDomain, signalClasses) {
-  const h = createHash2("sha256").update([seedDomain, ...[...signalClasses].sort()].join("|")).digest("hex").slice(0, 8);
-  return `CL-${h}`;
 }
 async function processSubmitJob(ctx, job) {
   const payload = JSON.parse(String(job.payload_json));
@@ -13213,12 +13502,23 @@ async function processSubmitJob(ctx, job) {
       updateCount
     });
     ctx.db.query("UPDATE submissions SET status = 'JUDGING' WHERE id = ?").run(submissionId);
+    const imageMap = pageImageMap(dossierBuf);
+    if (!imageMap.parseOk) {
+      audit(ctx, "system", "imagecheck.unavailable", "submission", submissionId, { seed: claims.seed_domain });
+    }
     const verdicts = [];
+    const claimRowIds = [];
     for (const c of claims.claims) {
       await sleep(350);
-      const v = judgeClaim({ item_code: c.item_code, evidence_page: c.evidence_page, ref_id: c.ref_id, pages: validation.dossierPages, seed_domain: claims.seed_domain });
-      verdicts.push({ item_code: c.item_code, evidence_page: c.evidence_page, ref_id: c.ref_id, verdict: v.verdict, reason: v.reason });
+      let v = judgeClaim({ item_code: c.item_code, evidence_page: c.evidence_page, ref_id: c.ref_id, pages: validation.dossierPages, seed_domain: claims.seed_domain });
+      let scoreReason;
+      if (v.verdict === "DIHITUNG" && imageMap.parseOk && !imageMap.pageHasImage[c.evidence_page - 1]) {
+        v = { verdict: "TIDAK VALID", reason: NO_IMAGE_REASON(c.evidence_page) };
+        scoreReason = v.reason;
+      }
+      verdicts.push({ item_code: c.item_code, evidence_page: c.evidence_page, ref_id: c.ref_id, verdict: v.verdict, reason: v.reason, score_reason: scoreReason });
       const claimId = newId();
+      claimRowIds.push(claimId);
       ctx.db.query("INSERT INTO claims (id, submission_id, item_code, evidence_page, ref_id, verdict, verdict_reason, points_awarded, score_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(claimId, submissionId, c.item_code, c.evidence_page, c.ref_id ?? null, v.verdict, v.reason, 0, "");
       ctx.db.query("INSERT INTO verdict_events (id, claim_id, from_state, to_state, actor, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(newId(), claimId, "PENDING", v.verdict, "ai_judge", v.reason, nowIso());
     }
@@ -13237,7 +13537,7 @@ async function processSubmitJob(ctx, job) {
     }
     const submissionIndex = teamSubmissionCount(ctx, teamId);
     const result = scoreSubmission({
-      claims: verdicts.map((v) => ({ item_code: v.item_code, verdict: v.verdict })),
+      claims: verdicts.map((v) => ({ item_code: v.item_code, verdict: v.verdict, score_reason: v.score_reason })),
       isFirstReporter,
       clusterIndex,
       submissionIndex,
@@ -13245,8 +13545,9 @@ async function processSubmitJob(ctx, job) {
       stackDiscounts: getSetting(ctx, "stack_discounts", "false") === "true",
       confirmedFalse: 0
     });
-    for (const t of result.trace) {
-      ctx.db.query("UPDATE claims SET verdict = ?, verdict_reason = ?, points_awarded = ?, score_reason = ? WHERE submission_id = ? AND item_code = ?").run(t.verdict_out, t.reason, t.counted_points, t.reason, submissionId, t.item_code);
+    for (let i = 0;i < result.trace.length; i++) {
+      const t = result.trace[i];
+      ctx.db.query("UPDATE claims SET verdict = ?, verdict_reason = ?, points_awarded = ?, score_reason = ? WHERE id = ?").run(t.verdict_out, t.reason, t.counted_points, t.reason, claimRowIds[i]);
     }
     ctx.db.query("UPDATE submissions SET status = 'SCORED', cluster_id = ?, provisional_points = ?, final_points = ?, score_trace_json = ? WHERE id = ?").run(clusterId, result.final, result.final, JSON.stringify(result), submissionId);
     ctx.db.query("UPDATE queue_jobs SET status = 'DONE', updated_at = ? WHERE id = ?").run(nowIso(), String(job.id));
@@ -13361,11 +13662,6 @@ Konteks Indonesia: Bahasa Indonesia / penargetan pengguna Indonesia, sesuai peni
     });
     page++;
   }
-  if (v.licence) {
-    claims.claims.push({ item_code: "LEGAL_CLAIM", evidence_page: page });
-    pages.push({ title: "4. Klaim legal situs", body: "Lisensi / syarat / kontak resmi situs terlihat di halaman yang diambil pipeline (lisensi, PAGCOR/BMM/iTech, atau badge 18+)." });
-    page++;
-  }
   if (v.trackers.length > 0) {
     claims.claims.push({ item_code: "ADS_NETWORK", evidence_page: page });
     pages.push({
@@ -13380,18 +13676,31 @@ Catatan: klaim ini hanya lolos bila integrasi live yang dieksekusi \u2014 pipeli
 async function processPipelineJob(ctx, job) {
   const payload = JSON.parse(String(job.payload_json));
   const teamId = String(job.team_id);
+  const jobId = String(job.id);
+  const failWindowClosed = () => {
+    ctx.db.query("UPDATE queue_jobs SET status = 'FAILED', error_json = ?, updated_at = ? WHERE id = ?").run(JSON.stringify({ errors: [WINDOW_CLOSED_MESSAGE], code: "window_closed" }), nowIso(), jobId);
+    ctx.db.query("UPDATE evidence_jobs SET status = 'failed', result_json = ? WHERE id = ?").run(JSON.stringify({ error: WINDOW_CLOSED_MESSAGE, code: "window_closed" }), jobId);
+    audit(ctx, "system", "pipeline.window_closed", "queue_job", jobId, { seed: payload.seed });
+  };
+  if (!isWindowOpen(ctx)) {
+    failWindowClosed();
+    return;
+  }
   try {
     const v = await verifySeed(payload.seed);
     const { claims, pages } = buildPackageFromVerification(v, teamId);
     const claimsBuf = Buffer.from(JSON.stringify(claims, null, 2));
     const dossierBuf = buildDossierPdf(pages, `Hackathon 303 -- Dossier ${payload.seed} -- SIMULASI`);
-    const jobId = String(job.id);
     ctx.db.query("UPDATE evidence_jobs SET status = 'done', result_json = ? WHERE id = ?").run(JSON.stringify({ verify: v, claims: claims.claims.map((c) => c.item_code) }), jobId);
     const receipt = enqueueSubmit(ctx, { claimsBuf, dossierBuf, claimsName: "claims.json", dossierName: "dossier.pdf" }, teamId, false, false);
     ctx.db.query("UPDATE queue_jobs SET receipt_json = ? WHERE id = ?").run(JSON.stringify({ chained_from_pipeline: jobId }), receipt.queue_id);
     ctx.db.query("UPDATE queue_jobs SET status = 'DONE', updated_at = ? WHERE id = ?").run(nowIso(), jobId);
     audit(ctx, "system", "pipeline.completed", "queue_job", jobId, { seed: payload.seed, chainedQueue: receipt.queue_id });
   } catch (e) {
+    if (e instanceof WindowClosedError) {
+      failWindowClosed();
+      return;
+    }
     ctx.db.query("UPDATE queue_jobs SET status = 'FAILED', error_json = ?, updated_at = ? WHERE id = ?").run(JSON.stringify({ errors: [String(e)] }), nowIso(), String(job.id));
     audit(ctx, "system", "pipeline.failed", "queue_job", String(job.id), { error: String(e) });
   }
@@ -13657,9 +13966,9 @@ if (!API_TOKEN) {
   setSetting(ctx, "api_token", API_TOKEN);
 }
 console.log(`[sim] API token (login / Bearer): ${API_TOKEN}`);
+var TEAM_ID = "ther12k";
 var BOOTSTRAP_SEEDED = ensureBootstrapKey(ctx, TEAM_ID);
 console.log(`[sim] API keys: bootstrap ${BOOTSTRAP_SEEDED ? "seeded" : "not set / already present"}; Google OAuth ${googleConfig() ? "configured" : "NOT configured (set GOOGLE_CLIENT_ID/SECRET \u2014 see docs/google-oauth-setup.md)"}`);
-var TEAM_ID = "ther12k";
 var FICTIONAL_SCORES = {
   "tim-fiksi-01": 132.4,
   "tim-fiksi-02": 121,
@@ -13672,6 +13981,7 @@ var json = (data, status = 200, extraHeaders = {}) => new Response(JSON.stringif
   headers: { "content-type": "application/json", ...extraHeaders }
 });
 var err = (status, code, message, extra = {}) => json({ error: code, message, ...extra }, status);
+var windowClosedErr = () => err(422, "window_closed", WINDOW_CLOSED_MESSAGE);
 function cookies(req) {
   const out = {};
   for (const part of (req.headers.get("cookie") ?? "").split(";")) {
@@ -14055,15 +14365,43 @@ ${trace.trace?.map((t) => `${t.item_code}: ${t.verdict_in} -> ${t.verdict_out}, 
     return json({ ok: false, errors: v.errors, warnings: v.warnings }, 422);
   const pre = preflightChecks(ctx, v.claims, v.dossierPages, TEAM_ID);
   return json({ ok: pre.ok && v.ok, structural: v, preflight: pre, nominal_points: v.nominalPoints }, pre.ok ? 200 : 422);
+}).post("/submissions/validate", async ({ request }) => {
+  const pkg = await readPackage(request);
+  if ("error" in pkg)
+    return pkg.error;
+  let claims;
+  try {
+    claims = JSON.parse(pkg.claimsBuf.toString("utf8"));
+  } catch {
+    return json({ ok: false, errors: ["claims.json tidak bisa diparse (bukan JSON valid)."] }, 422);
+  }
+  if (!Array.isArray(claims.claims) || !claims.seed_domain) {
+    return json({ ok: false, errors: ["claims.json harus berisi seed_domain dan daftar claims."] }, 422);
+  }
+  if (pkg.dossierBuf.subarray(0, 4).toString() !== "%PDF") {
+    return json({ ok: false, errors: ["Dossier bukan file PDF."] }, 422);
+  }
+  const validation = previewSubmission(claims, pkg.dossierBuf, previewContext(ctx, TEAM_ID, claims));
+  return json({ ok: true, validation, queued: false, message: "Preview saja \u2014 tidak ada yang masuk antrian." });
 }).post("/submissions", async ({ request }) => {
+  if (!isWindowOpen(ctx))
+    return windowClosedErr();
   const pkg = await readPackage(request);
   if ("error" in pkg)
     return pkg.error;
   const v = validatePackage({ claimsBuf: pkg.claimsBuf, dossierBuf: pkg.dossierBuf, claimsName: "claims.json", dossierName: "dossier.pdf" }, pkg.combined);
   if (!v.ok)
     return json({ ok: false, errors: v.errors, warnings: v.warnings }, 422);
-  const receipt = enqueueSubmit(ctx, { claimsBuf: pkg.claimsBuf, dossierBuf: pkg.dossierBuf, claimsName: "claims.json", dossierName: "dossier.pdf" }, TEAM_ID, pkg.combined, false);
-  return json({ ...receipt, message: "Diterima ke antrian. Judging/scoring berjalan async \u2014 cek status_url." }, 202);
+  const validation = v.claims ? previewSubmission(v.claims, pkg.dossierBuf, previewContext(ctx, TEAM_ID, v.claims)) : null;
+  let receipt;
+  try {
+    receipt = enqueueSubmit(ctx, { claimsBuf: pkg.claimsBuf, dossierBuf: pkg.dossierBuf, claimsName: "claims.json", dossierName: "dossier.pdf" }, TEAM_ID, pkg.combined, false);
+  } catch (e) {
+    if (e instanceof WindowClosedError)
+      return windowClosedErr();
+    throw e;
+  }
+  return json({ ...receipt, validation, message: "Diterima ke antrian. Judging/scoring berjalan async \u2014 cek status_url." }, 202);
 }).get("/submissions", () => json({ submissions: submissionsList(TEAM_ID) })).get("/submissions/:id", ({ params }) => {
   const id = decodeURIComponent(params.id);
   const sub = ctx.db.query("SELECT * FROM submissions WHERE id = ?").get(id);
@@ -14072,6 +14410,8 @@ ${trace.trace?.map((t) => `${t.item_code}: ${t.verdict_in} -> ${t.verdict_out}, 
   const claims = ctx.db.query("SELECT * FROM claims WHERE submission_id = ? ORDER BY rowid").all(id);
   return json({ ...sub, claims });
 }).post("/submissions/:id/update", async ({ request, params }) => {
+  if (!isWindowOpen(ctx))
+    return windowClosedErr();
   const id = decodeURIComponent(params.id);
   const sub = ctx.db.query("SELECT * FROM submissions WHERE id = ?").get(id);
   if (!sub)
@@ -14086,7 +14426,14 @@ ${trace.trace?.map((t) => `${t.item_code}: ${t.verdict_in} -> ${t.verdict_out}, 
     return json({ ok: false, errors: v.errors }, 422);
   if (v.claims?.seed_domain !== sub.seed_domain)
     return err(422, "seed_mismatch", "Update harus memakai seed domain yang sama persis.");
-  const receipt = enqueueSubmit(ctx, { claimsBuf: pkg.claimsBuf, dossierBuf: pkg.dossierBuf, claimsName: "claims.json", dossierName: "dossier.pdf" }, TEAM_ID, pkg.combined, true, id);
+  let receipt;
+  try {
+    receipt = enqueueSubmit(ctx, { claimsBuf: pkg.claimsBuf, dossierBuf: pkg.dossierBuf, claimsName: "claims.json", dossierName: "dossier.pdf" }, TEAM_ID, pkg.combined, true, id);
+  } catch (e) {
+    if (e instanceof WindowClosedError)
+      return windowClosedErr();
+    throw e;
+  }
   return json({ ...receipt, submission_id: id, message: "Update diterima ke antrian." }, 202);
 }).get("/receipts", () => json({ receipts: submissionsList(TEAM_ID).filter((s) => s.accepted_at) })).get("/leaderboard", () => json({ leaderboard: leaderboardRows() })).get("/clusters", () => json({ clusters: ctx.db.query("SELECT * FROM clusters").all() })).get("/clusters/:id", ({ params }) => {
   const id = decodeURIComponent(params.id);
@@ -14140,9 +14487,9 @@ ${trace.trace?.map((t) => `${t.item_code}: ${t.verdict_in} -> ${t.verdict_out}, 
   ctx.db.query("INSERT INTO verdict_events (id, claim_id, from_state, to_state, actor, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(newId(), claimId, from, body.verdict, "auditor", body.reason, nowIso());
   const subId = String(claim.submission_id);
   const sub = ctx.db.query("SELECT * FROM submissions WHERE id = ?").get(subId);
-  const claims = ctx.db.query("SELECT item_code, verdict FROM claims WHERE submission_id = ?").all(subId);
+  const claimRows = ctx.db.query("SELECT id, item_code, verdict FROM claims WHERE submission_id = ? ORDER BY rowid").all(subId);
   const result = scoreSubmission({
-    claims,
+    claims: claimRows.map((c) => ({ item_code: c.item_code, verdict: c.verdict })),
     isFirstReporter: true,
     clusterIndex: sub.cluster_id ? 1 : 0,
     submissionIndex: 1,
@@ -14150,8 +14497,9 @@ ${trace.trace?.map((t) => `${t.item_code}: ${t.verdict_in} -> ${t.verdict_out}, 
     stackDiscounts: getSetting(ctx, "stack_discounts", "false") === "true",
     confirmedFalse: 0
   });
-  for (const t of result.trace) {
-    ctx.db.query("UPDATE claims SET verdict = ?, points_awarded = ?, score_reason = ? WHERE submission_id = ? AND item_code = ?").run(t.verdict_out, t.counted_points, t.reason, subId, t.item_code);
+  for (let i = 0;i < result.trace.length; i++) {
+    const t = result.trace[i];
+    ctx.db.query("UPDATE claims SET verdict = ?, points_awarded = ?, score_reason = ? WHERE id = ?").run(t.verdict_out, t.counted_points, t.reason, claimRows[i].id);
   }
   ctx.db.query("UPDATE submissions SET provisional_points = ?, final_points = ?, score_trace_json = ? WHERE id = ?").run(result.final, result.final, JSON.stringify(result), subId);
   audit(ctx, "auditor", "audit.decide", "claim", claimId, { from, to: body.verdict, rescore: result.final });

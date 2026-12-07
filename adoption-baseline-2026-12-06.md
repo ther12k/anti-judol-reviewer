@@ -637,7 +637,95 @@ Rizky's decision (2026-12-06): (1) dashboard login via Gmail (Google OAuth 2.0),
 - Files changed: `scripts/transfer.py` (machine-id fix + new default),
   `README.md` (new machine id, URLs, PIDs, window-closed note),
   this baseline (record #7). No sim source, test, or scoring change.
+- Pushed to the public repo (snapshot API): commit 9b387c06, 27 files,
+  head verified d7d3b7f9 before pushing, no divergence. Sync record
+  updated (7 entries).
 - NOT fixed here (still open): claims-file collision for byte-identical
   dossiers (stress test §8.2); evidence-jobs pipeline bypasses the HTTP
   window gate (record #6) — a pipeline-chained submit could still
   enqueue while the window is closed.
+
+## Change record #8 — window gate closed at the choke point: enqueueSubmit (2026-12-07 ~08:35–08:45 WIB)
+
+- Requirement (Rizky, "lanjut" 2026-12-07 08:32 WIB): close the gap recorded
+  in #6 — the evidence-jobs pipeline chained into `enqueueSubmit` directly,
+  bypassing the HTTP intake gate, so a pipeline-chained submit could still
+  enqueue while the window is closed. The HTTP handlers already rejected
+  with 422 window_closed; `enqueueSubmit` itself did not check.
+- Fix (one coherent change — the window check now lives in ONE place and
+  every enqueue path funnels through it):
+  - `src/queue.ts` — exports `WINDOW_CLOSED_MESSAGE`,
+    `WindowClosedError` (`.code = "window_closed"`) and `isWindowOpen(ctx)`
+    (`getSetting(ctx, "window_open", "true") !== "false"`).
+    `enqueueSubmit` throws `WindowClosedError` as its FIRST line, before
+    any file write, validation, or queue insert. `processPipelineJob`
+    checks the window FIRST — before the external verify fetch and before
+    the evidence job is marked done — and on a closed window fails cleanly
+    via `failWindowClosed()`: queue job FAILED with
+    `{errors: [message], code: "window_closed"}`, evidence job status
+    "failed" with the same reason, audit event `pipeline.window_closed`.
+    The catch block also handles the race (window closes mid-verify):
+    `enqueueSubmit` throws, the same clean failure runs. Nothing is
+    enqueued, no gap is spent, no score changes.
+  - `src/server.ts` — the local `isWindowOpen` closure is gone; both
+    intake handlers now call the shared `isWindowOpen(ctx)` and keep
+    their early 422 (unchanged behaviour). The two `enqueueSubmit` calls
+    are wrapped in a race guard: a `WindowClosedError` there still answers
+    422 `window_closed`, never 500.
+  - `src/mcp.ts` — `ajr_submit_report` catches `WindowClosedError` from
+    `enqueueSubmit` and returns a clean tool error
+    (`window_closed: <message>`) instead of a 500. The MCP submit path
+    was a third unguarded enqueue path; it is now closed too.
+- Files changed: `src/queue.ts`, `src/server.ts`, `src/mcp.ts`,
+  `test/pipeline-window.test.ts` (new),
+  `test/mcp.test.ts` (one test added),
+  `sim-bundle.mjs` (refreshed to the deployed build — it was stale since
+  record #3, sha d2878ff8; now 4495e684…), this baseline (record #8).
+- Tests: `bun test` → **70 pass / 0 fail, exit 0** (was 65; +5 new).
+  - `test/pipeline-window.test.ts` (4 tests): unit — closed `enqueueSubmit`
+    throws `WindowClosedError` (code `window_closed`), writes no files and
+    queues nothing; open enqueues normally with a receipt. E2E on a spawned
+    server (port 3194, temp DATA_DIR): closed pipeline job → evidence
+    "failed" + queue FAILED, both with `code: "window_closed"`, audit
+    `pipeline.window_closed` present, submissions 0; open pipeline job
+    (example.com, one real fetch) → evidence "done", chained submit
+    enqueued and scored, submissions 1.
+  - `test/mcp.test.ts` (1 test added): window closed →
+    `ajr_submit_report` is a `window_closed` tool error, nothing queued.
+  - No test deleted, skipped, or relaxed. HTTP behaviour unchanged
+    (existing window tests still pass: submit/update 422, validate 200).
+- Build: `bun build --target=bun src/server.ts` → exit 0, 0.55 MB,
+  sha256 4495e68413483238356ca0d1a98fbf510f53e77992ba6e7e41d4c77d9eeb6255.
+- Checks — live (deployed, same InstaBox host
+  m_agre4ddp6cqdm52nz7ligzjs6q): bundle transferred with
+  `scripts/transfer.py --machine-id m_agre4ddp6cqdm52nz7ligzjs6q`
+  (91 chunks, remote sha256 matches local exactly, BUN_TARGET_OK).
+  Sim restarted by PID (old 5425 → new 8618); MCP bundle unchanged and
+  NOT restarted (PID 5515 still running).
+  - Token note: the first restart attempt used a token grep'd from
+    `server.log` (`sim-[0-9a-f]{8,}`) — it answered 401, so the restart
+    was aborted before killing anything (guard worked). The log token is
+    NOT the live token. The authoritative token is the `api_token`
+    setting in the SQLite DB; it was read on-machine with bun:sqlite
+    (never printed) and verified 200 before the restart. Future restarts
+    should read the DB setting, not grep the log.
+  - Live verification (public URLs + on-machine checks, ~08:42 WIB):
+    `/` → 200, `/dashboard` → 200, MCP `/` → 200; `POST
+    /api/v1/submissions` → **422 window_closed**; `POST
+    /api/v1/submissions/validate` → 200, preview_score 2, queued=false;
+    `POST /api/v1/evidence-jobs` (ajrtest.example) → 202, job Q-000001 →
+    evidence status **failed** with
+    `{error: "Jendela submit sudah ditutup …", code: "window_closed"}`,
+    queue status **FAILED** with the same code, audit
+    `pipeline.window_closed` present; `teams/me` → subs **0**, score 0
+    (nothing queued, no score change); MCP no-auth initialize → 401.
+    The failed pipeline job row (Q-000001) is the verification artifact
+    itself — a refused job, not a submission.
+  - Temp verification files on the machine (/tmp/token.mjs,
+    /tmp/verify-window.sh, /tmp/v-claims.json, /tmp/v-dossier.pdf,
+    /tmp/sub-out.json, /tmp/val-out.json) were removed after the checks.
+- Pushed to the public repo (snapshot API): commit [PENDING — fill after
+  push], head verified 9b387c06 before pushing, no divergence. Sync record
+  updated (8 entries).
+- NOT fixed here (still open): claims-file collision for byte-identical
+  dossiers (stress test §8.2).

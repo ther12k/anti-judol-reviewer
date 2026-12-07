@@ -20,7 +20,7 @@ import {
   fetchGoogleUserinfo, emailAllowed, SESSION_COOKIE, SESSION_TTL_SECONDS,
   type ApiScope,
 } from "./auth.ts";
-import { validatePackage, preflightChecks, enqueueSubmit, queuePosition, gapWaitSeconds, startWorker } from "./queue.ts";
+import { validatePackage, preflightChecks, enqueueSubmit, queuePosition, gapWaitSeconds, startWorker, isWindowOpen, WindowClosedError, WINDOW_CLOSED_MESSAGE, type QueueReceipt } from "./queue.ts";
 import { previewSubmission, previewContext } from "./validate.ts";
 import { scoreSubmission, type Verdict } from "./scoring.ts";
 import { REGISTRY, BASIC_CAP, CLUSTER_CAP, GAP_SECONDS } from "./registry.ts";
@@ -68,10 +68,12 @@ const err = (status: number, code: string, message: string, extra: Record<string
 // Window gate (change #6 — window closed 2026-12-06 23:59 WIB): when the
 // submission window is closed, intake rejects BEFORE any validation or
 // queueing work — no queue entry, no gap spent, no score change. Validate
-// (preview-only) and reads stay open.
-const isWindowOpen = () => getSetting(ctx, "window_open", "true") !== "false";
-const windowClosedErr = () =>
-  err(422, "window_closed", "Jendela submit sudah ditutup — sim tidak lagi menerima submisi baru.");
+// (preview-only) and reads stay open. The check itself lives in queue.ts
+// (change #8) so every enqueue path shares it; the handlers below keep the
+// early check so a closed window still answers 422 without reading the
+// upload, and the race guard after it so a window that closes mid-intake
+// still answers 422 instead of 500.
+const windowClosedErr = () => err(422, "window_closed", WINDOW_CLOSED_MESSAGE);
 
 type AuthInfo =
   | { kind: "operator" }
@@ -598,7 +600,7 @@ const app = new Elysia()
         return json({ ok: true, validation, queued: false, message: "Preview saja — tidak ada yang masuk antrian." });
       })
       .post("/submissions", async ({ request }) => {
-        if (!isWindowOpen()) return windowClosedErr();
+        if (!isWindowOpen(ctx)) return windowClosedErr();
         const pkg = await readPackage(request);
         if ("error" in pkg) return pkg.error;
         const v = validatePackage({ claimsBuf: pkg.claimsBuf, dossierBuf: pkg.dossierBuf, claimsName: "claims.json", dossierName: "dossier.pdf" }, pkg.combined);
@@ -610,7 +612,13 @@ const app = new Elysia()
         // The pre-submit checker block rides along so the submitter sees the
         // portal-rule verdicts (dedup / image / preview) at submit time.
         const validation = v.claims ? previewSubmission(v.claims, pkg.dossierBuf, previewContext(ctx, TEAM_ID, v.claims)) : null;
-        const receipt = enqueueSubmit(ctx, { claimsBuf: pkg.claimsBuf, dossierBuf: pkg.dossierBuf, claimsName: "claims.json", dossierName: "dossier.pdf" }, TEAM_ID, pkg.combined, false);
+        let receipt: QueueReceipt;
+        try {
+          receipt = enqueueSubmit(ctx, { claimsBuf: pkg.claimsBuf, dossierBuf: pkg.dossierBuf, claimsName: "claims.json", dossierName: "dossier.pdf" }, TEAM_ID, pkg.combined, false);
+        } catch (e) {
+          if (e instanceof WindowClosedError) return windowClosedErr();
+          throw e;
+        }
         return json({ ...receipt, validation, message: "Diterima ke antrian. Judging/scoring berjalan async — cek status_url." }, 202);
       })
       .get("/submissions", () => json({ submissions: submissionsList(TEAM_ID) }))
@@ -622,7 +630,7 @@ const app = new Elysia()
         return json({ ...sub, claims });
       })
       .post("/submissions/:id/update", async ({ request, params }) => {
-        if (!isWindowOpen()) return windowClosedErr();
+        if (!isWindowOpen(ctx)) return windowClosedErr();
         const id = decodeURIComponent(params.id);
         const sub = ctx.db.query("SELECT * FROM submissions WHERE id = ?").get(id) as Record<string, unknown> | null;
         if (!sub) return err(404, "not_found", "Submisi tidak ditemukan.");
@@ -632,7 +640,13 @@ const app = new Elysia()
         const v = validatePackage({ claimsBuf: pkg.claimsBuf, dossierBuf: pkg.dossierBuf, claimsName: "claims.json", dossierName: "dossier.pdf" }, pkg.combined);
         if (!v.ok) return json({ ok: false, errors: v.errors }, 422);
         if (v.claims?.seed_domain !== sub.seed_domain) return err(422, "seed_mismatch", "Update harus memakai seed domain yang sama persis.");
-        const receipt = enqueueSubmit(ctx, { claimsBuf: pkg.claimsBuf, dossierBuf: pkg.dossierBuf, claimsName: "claims.json", dossierName: "dossier.pdf" }, TEAM_ID, pkg.combined, true, id);
+        let receipt: QueueReceipt;
+        try {
+          receipt = enqueueSubmit(ctx, { claimsBuf: pkg.claimsBuf, dossierBuf: pkg.dossierBuf, claimsName: "claims.json", dossierName: "dossier.pdf" }, TEAM_ID, pkg.combined, true, id);
+        } catch (e) {
+          if (e instanceof WindowClosedError) return windowClosedErr();
+          throw e;
+        }
         return json({ ...receipt, submission_id: id, message: "Update diterima ke antrian." }, 202);
       })
       .get("/receipts", () => json({ receipts: submissionsList(TEAM_ID).filter((s) => s.accepted_at) }))

@@ -5,7 +5,7 @@ import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openStore, seed, type Ctx } from "../src/store.ts";
+import { openStore, seed, setSetting, type Ctx } from "../src/store.ts";
 import { createApiKey } from "../src/auth.ts";
 import { handleMcpRpc, MCP_TOOLS, type McpAuth } from "../src/mcp.ts";
 import { buildDossierPdf } from "../src/pdfgen.ts";
@@ -145,6 +145,18 @@ describe("submit tool", () => {
     const job = JSON.parse((q.body as { result: { content: { text: string }[] } }).result.content[0].text);
     expect(job.status).toBe("QUEUED");
     expect(job.position).toBe(1);
+  });
+  test("window closed → ajr_submit_report is a window_closed error, nothing queued", async () => {
+    // Change #8: enqueueSubmit is the single choke point, so the MCP
+    // submit tool refuses too — as a clean tool error, not a crash.
+    setSetting(ctx, "window_open", "false");
+    const pkg = validPackage();
+    const r = await handleMcpRpc(ctx, submitAuth(), { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "ajr_submit_report", arguments: pkg } });
+    const result = (r.body as { result: { isError?: boolean; content: { text: string }[] } }).result;
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("window_closed");
+    const jobs = ctx.db.query("SELECT COUNT(*) c FROM queue_jobs").get() as { c: number };
+    expect(jobs.c).toBe(0);
   });
   test("invalid package is rejected with the validation errors", async () => {
     const r = await handleMcpRpc(ctx, submitAuth(), {

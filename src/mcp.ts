@@ -18,7 +18,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { openStore, seed, getSetting, teamTotal, teamSubmissionCount, teamClusterCount, type Ctx } from "./store.ts";
 import { verifyApiKey, type ApiScope } from "./auth.ts";
-import { validatePackage, enqueueSubmit, queuePosition, gapWaitSeconds } from "./queue.ts";
+import { validatePackage, enqueueSubmit, queuePosition, gapWaitSeconds, WindowClosedError, WINDOW_CLOSED_MESSAGE } from "./queue.ts";
 
 const TEAM_ID = "ther12k";
 const FICTIONAL_SCORES: Record<string, number> = {
@@ -176,11 +176,19 @@ async function callTool(ctx: Ctx, auth: McpAuth, name: string, args: Record<stri
       const combined = args.combined === true;
       const v = validatePackage({ claimsBuf, dossierBuf, claimsName: "claims.json", dossierName: "dossier.pdf" }, combined);
       if (!v.ok) return toolError(`Package invalid: ${v.errors.join("; ")}`);
-      const receipt = enqueueSubmit(
-        ctx,
-        { claimsBuf, dossierBuf, claimsName: "claims.json", dossierName: "dossier.pdf" },
-        TEAM_ID, combined, false,
-      );
+      let receipt;
+      try {
+        receipt = enqueueSubmit(
+          ctx,
+          { claimsBuf, dossierBuf, claimsName: "claims.json", dossierName: "dossier.pdf" },
+          TEAM_ID, combined, false,
+        );
+      } catch (e) {
+        // Window gate (change #8): enqueueSubmit is the single choke point —
+        // a closed window must answer with a clean tool error, not a 500.
+        if (e instanceof WindowClosedError) return toolError(`window_closed: ${WINDOW_CLOSED_MESSAGE}`);
+        throw e;
+      }
       return toolText({ ...receipt, message: "Accepted into the queue. Judging/scoring runs async — check ajr_queue_status." });
     }
     default:
