@@ -578,3 +578,66 @@ Rizky's decision (2026-12-06): (1) dashboard login via Gmail (Google OAuth 2.0),
   worker; separate change.
 - NOT fixed here (still open): claims-file collision for byte-identical
   dossiers (stress test §8.2).
+
+## Change record #7 — host recreated + redeploy + window closed live (2026-12-07 ~08:10–08:20 WIB)
+
+- Requirement (Rizky, approved 2026-12-07 08:08 WIB): recreate the
+  InstaBox host and redeploy the sim + MCP, then close the submission
+  window live. The old host `dailystand-test`
+  (`m_agrd7dvj6auhaci2tzmh7xogfa`) was deleted (see record #6) with its
+  DB, MCP, operator token and bootstrap key; the account had no machines
+  at all (`list-machines` → empty, verified before creating). No code
+  changes — pure redeploy of repo head d7d3b7f9 (pre-submit checker +
+  window gate) on a fresh host; fresh DB is correct, old rehearsal data
+  is NOT restored.
+- New host: `dailystand-test` (`m_agre4ddp6cqdm52nz7ligzjs6q`),
+  agent-browser, 4 vCPU / 8 GiB, free plan. Created 08:09 WIB
+  (`create-machine`, op op_agre4ddp6aq52o735liz6i3zau); `get-machine`
+  showed `running` on the first poll. Bun 1.4.4 on the machine.
+  App dir `/data/home/imphnen-sim/`, data at `/data/home/data` (bundle-
+  relative `../data`, as before).
+- Transfer script fix (required for the redeploy, `scripts/transfer.py`
+  only): the `--machine-id` argument was parsed but never used —
+  `instabox_exec` hardcoded the old `MACHINE_ID`, so the first transfer
+  hit the deleted machine (404 "machine not found"). Fixed:
+  `instabox_exec` now takes `machine_id`, all call sites pass
+  `args.machine_id`, and the default `MACHINE_ID` is the new machine.
+  No sim code changed.
+- Builds (from repo head, exit 0): `bun test` → **65 pass / 0 fail**
+  (before the transfer); `bun build --target=bun src/server.ts` →
+  0.55 MB, sha256 e58ddf1e… (same as record #6); `bun build
+  --target=bun src/mcp.ts` → 0.44 MB, sha256 d6688626….
+- Transfer: sim 91 chunks + MCP 73 chunks, remote sha256 matched local
+  exactly both, BUN_TARGET_OK both.
+- Start: sim `nohup env PORT=3000 bun run sim-bundle.mjs` → PID 5425,
+  `:3000 /` → 200, log shows generated operator token + "listening on
+  :3000 (data: /data/home/data)". MCP first start failed: the leading
+  `cd ... && nohup ... &` backgrounded the `cd` too, so the MCP start
+  ran in the wrong cwd (bundle not found, no mcp.log in the app dir).
+  Restarted with absolute paths → PID 5515, `:3001 /` → 200, same data
+  dir. Both listen on 0.0.0.0.
+- Published: sim https://3000-agre4ddp6cqdm52nz7ligzjs6q.instabox.tech,
+  MCP https://3001-agre4ddp6cqdm52nz7ligzjs6q.instabox.tech (both
+  public, no expiry).
+- Window closed live: operator token taken from the on-machine server
+  log only (never printed/copied out); `POST /api/v1/admin/window/close`
+  → 200 `{"window_open": false}`.
+- Live verification (public URLs, ~08:19 WIB): `/` → 200 (2.6 s),
+  `/dashboard` → 200 (2.7 s), MCP `/` → 200; `POST
+  /api/v1/submissions/validate` (temp submit-scope API key, created +
+  revoked on-machine; key never left the machine) → 200,
+  preview_score 2, items counted/counted, pages_with_image [2,3],
+  queued=false; `POST /api/v1/submissions` with the same test package
+  → **422 window_closed** ("Jendela submit sudah ditutup — sim tidak
+  lagi menerima submisi baru."); `teams/me` → score 0, rank 6,
+  submissions_used 0, clusters 0, gap 0, window_close_at
+  2026-12-06T23:59:00+07:00 (fresh DB); submissions list → [];
+  MCP no-auth initialize → 401; temp key revoked (200) → teams/me
+  with it → 401 (dead).
+- Files changed: `scripts/transfer.py` (machine-id fix + new default),
+  `README.md` (new machine id, URLs, PIDs, window-closed note),
+  this baseline (record #7). No sim source, test, or scoring change.
+- NOT fixed here (still open): claims-file collision for byte-identical
+  dossiers (stress test §8.2); evidence-jobs pipeline bypasses the HTTP
+  window gate (record #6) — a pipeline-chained submit could still
+  enqueue while the window is closed.

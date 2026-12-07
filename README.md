@@ -23,12 +23,18 @@ Built 2026-12-06 (Phase 1 + Phase 2 of the design doc in
 
 ## What is deployed
 
-- **URL:** https://3000-agrd7dvj6auhaci2tzmh7xogfa.instabox.tech
-- **Machine:** InstaBox `dailystand-test` (`m_agrd7dvj6auhaci2tzmh7xogfa`), agent-browser, 4 vCPU / 8 GiB
+- **URL:** https://3000-agre4ddp6cqdm52nz7ligzjs6q.instabox.tech
+- **Machine:** InstaBox `dailystand-test` (`m_agre4ddp6cqdm52nz7ligzjs6q`), agent-browser, 4 vCPU / 8 GiB
+  (recreated 2026-12-07 ~08:10 WIB — the previous machine
+  `m_agrd7dvj6auhaci2tzmh7xogfa` was deleted with its DB; this is a fresh
+  host with a fresh DB, redeployed from repo head d7d3b7f9. Sim PID 5425,
+  MCP PID 5515. Window closed live on first start — the sim no longer
+  accepts submissions, see change record #7 in
+  `adoption-baseline-2026-12-06.md`.)
 - **On the machine:** `/data/home/imphnen-sim/sim-bundle.mjs` (single-file Bun bundle of `src/`)
   and `/data/home/imphnen-sim/mcp-bundle.mjs` (MCP server, `src/mcp.ts`),
   both running via nohup — main server on port 3000, MCP server on port
-  3001 (public URL https://3001-agrd7dvj6auhaci2tzmh7xogfa.instabox.tech
+  3001 (public URL https://3001-agre4ddp6cqdm52nz7ligzjs6q.instabox.tech
   after `publish-port`). Data (SQLite) at `/data/home/data/sim.db`
   (note: `../data` relative to the bundle, i.e. `/data/home/data`, not inside `imphnen-sim/`).
   Both processes share the one SQLite file (WAL mode + `PRAGMA
@@ -125,7 +131,7 @@ identical to the Bun.serve build.
 ## Caveats
 
 - **Machine auto-suspends after 1800 s idle** (InstaBox free plan). If the URL stops responding,
-  resume the machine (`instabox.py start-machine --id m_agrd7dvj6auhaci2tzmh7xogfa`); the server
+  resume the machine (`instabox.py start-machine --id m_agre4ddp6cqdm52nz7ligzjs6q`); the server
   restarts are via nohup so it must be re-started manually after a suspend/resume — data persists on disk.
 - The rehearsal used a **fresh database** on the deployed server, so the combined package is the only
   submission there. Re-submitting the same seed would be rejected by pre-flight as "already submitted"
