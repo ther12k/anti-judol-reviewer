@@ -21,7 +21,7 @@ import {
   type ApiScope,
 } from "./auth.ts";
 import { validatePackage, preflightChecks, enqueueSubmit, queuePosition, gapWaitSeconds, startWorker, isWindowOpen, WindowClosedError, WINDOW_CLOSED_MESSAGE, type QueueReceipt } from "./queue.ts";
-import { previewSubmission, previewContext } from "./validate.ts";
+import { previewSubmission, previewContext, SCREENSHOT_WARNING_CODE } from "./validate.ts";
 import { scoreSubmission, type Verdict } from "./scoring.ts";
 import { REGISTRY, BASIC_CAP, CLUSTER_CAP, GAP_SECONDS } from "./registry.ts";
 import { shell, esc, verdictBadge, fmtGap, greeting, gapRing, icon, type TabKey } from "./ui.ts";
@@ -717,7 +717,7 @@ const app = new Elysia()
         // Full rescore of the submission (and its cluster mates) from step 1.
         const subId = String(claim.submission_id);
         const sub = ctx.db.query("SELECT * FROM submissions WHERE id = ?").get(subId) as Record<string, unknown>;
-        const claimRows = ctx.db.query("SELECT id, item_code, verdict FROM claims WHERE submission_id = ? ORDER BY rowid").all(subId) as { id: string; item_code: string; verdict: Verdict }[];
+        const claimRows = ctx.db.query("SELECT id, item_code, verdict, score_reason FROM claims WHERE submission_id = ? ORDER BY rowid").all(subId) as { id: string; item_code: string; verdict: Verdict; score_reason: string | null }[];
         const result = scoreSubmission({
           claims: claimRows.map((c) => ({ item_code: c.item_code, verdict: c.verdict })),
           isFirstReporter: true,
@@ -728,11 +728,15 @@ const app = new Elysia()
           confirmedFalse: 0,
         });
         // Apply per claim ROW (not per item_code) — duplicate codes have one
-        // trace entry per occurrence.
+        // trace entry per occurrence. A screenshot_missing warning recorded
+        // on the row (warning-only, change #9) survives the rescore: it is a
+        // property of the dossier page, not of the verdict.
         for (let i = 0; i < result.trace.length; i++) {
           const t = result.trace[i];
+          const prev = String(claimRows[i].score_reason ?? "");
+          const scoreReason = prev.startsWith(`${SCREENSHOT_WARNING_CODE}:`) ? prev : t.reason;
           ctx.db.query("UPDATE claims SET verdict = ?, points_awarded = ?, score_reason = ? WHERE id = ?").run(
-            t.verdict_out, t.counted_points, t.reason, claimRows[i].id,
+            t.verdict_out, t.counted_points, scoreReason, claimRows[i].id,
           );
         }
         ctx.db.query("UPDATE submissions SET provisional_points = ?, final_points = ?, score_trace_json = ? WHERE id = ?").run(

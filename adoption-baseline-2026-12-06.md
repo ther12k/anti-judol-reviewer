@@ -724,8 +724,6 @@ Rizky's decision (2026-12-06): (1) dashboard login via Gmail (Google OAuth 2.0),
   - Temp verification files on the machine (/tmp/token.mjs,
     /tmp/verify-window.sh, /tmp/v-claims.json, /tmp/v-dossier.pdf,
     /tmp/sub-out.json, /tmp/val-out.json) were removed after the checks.
-- Pushed to the public repo (snapshot API): commit [PENDING — fill after
-  push], head verified 9b387c06 before pushing, no divergence. Sync record
-  updated (8 entries).
+- Pushed to the public repo (snapshot API): commit 3fafb50451138f23b9a9fb8baf0983d36b44bf53, head verified 9b387c06 before pushing, no divergence; head re-verified after. Sync record updated (8 entries). (Note: this "pushed" line was filled in after the push, so it rides on the next push.)
 - NOT fixed here (still open): claims-file collision for byte-identical
   dossiers (stress test §8.2).

@@ -30,7 +30,7 @@ function validClaims() {
 
 function imgDossierB64(): string {
   // Pages 2-3 carry an Image XObject each, so the pre-submit checker counts
-  // both claims (preview 2) instead of zeroing them as no-image.
+  // both claims (preview 2) with no screenshot warning.
   return buildTestPdf([
     { text: "cover", image: false },
     { text: "Bukti situs aktif http status 200", image: true },

@@ -12816,7 +12816,8 @@ function scoreSubmission(input) {
 var DUPLICATE_REASON = "duplicate \u2014 only the first claim per code counts";
 var UNKNOWN_CODE_REASON = "not in portal item list";
 var CANNOT_VERIFY_REASON = "Gambar di halaman bukti tidak bisa diverifikasi (PDF tidak bisa dipindai) \u2014 item ini dikeluarkan dari preview, bukan 0.";
-var NO_IMAGE_REASON = (page) => `Halaman ${page} tidak memuat gambar/screenshot \u2014 item ini 0 (portal: tiap halaman bukti wajib ada gambar).`;
+var NO_IMAGE_WARNING = (page) => `screenshot_missing: Halaman ${page} tidak memuat gambar/screenshot \u2014 peringatan saja, poin tetap dihitung (portal tidak menegakkan aturan ini secara konsisten).`;
+var SCREENSHOT_WARNING_CODE = "screenshot_missing";
 var JURI_HELD_REASON = "Item JURI \u2014 ditahan untuk peninjauan komite (tidak pernah difinalisasi otomatis).";
 function deriveClusterId(seedDomain, signalClasses) {
   const h = createHash2("sha256").update([seedDomain, ...[...signalClasses].sort()].join("|")).digest("hex").slice(0, 8);
@@ -12856,7 +12857,8 @@ function previewSubmission(claims, dossierBuf, context) {
       status: "counted",
       registry_points: def?.points ?? 0,
       preview_points: null,
-      reason: ""
+      reason: "",
+      warnings: []
     };
     if (!def) {
       base.status = "unknown-code";
@@ -12881,11 +12883,11 @@ function previewSubmission(claims, dossierBuf, context) {
       continue;
     }
     if (!images.pageHasImage[c.evidence_page - 1]) {
-      base.status = "no-image";
-      base.reason = NO_IMAGE_REASON(c.evidence_page);
-      scoreClaims.push({ item_code: c.item_code, verdict: "TIDAK VALID", score_reason: base.reason });
-      items.push(base);
-      continue;
+      base.warnings.push({
+        code: SCREENSHOT_WARNING_CODE,
+        page: c.evidence_page,
+        message: NO_IMAGE_WARNING(c.evidence_page)
+      });
     }
     if (def.cls === "JURI") {
       base.status = "held";
@@ -12923,9 +12925,10 @@ function previewSubmission(claims, dossierBuf, context) {
   const distinctCodes = new Set(claims.claims.filter((c) => REGISTRY[c.item_code]).map((c) => c.item_code)).size;
   const countedNominal = items.filter((it) => it.status === "counted" || it.status === "cut").reduce((s, it) => s + it.registry_points, 0);
   const cannotVerifyCount = items.filter((it) => it.status === "cannot-verify").length;
+  const screenshotWarningCount = items.reduce((s, it) => s + it.warnings.length, 0);
   return {
     preview_score: result.final,
-    preview_score_note: "Perkiraan sementara sebelum judging \u2014 JURI ditahan (0) dan skor final bisa berbeda setelah judging." + (cannotVerifyCount > 0 ? ` ${cannotVerifyCount} item dikeluarkan dari preview karena gambarnya tidak bisa diverifikasi.` : ""),
+    preview_score_note: "Perkiraan sementara sebelum judging \u2014 JURI ditahan (0) dan skor final bisa berbeda setelah judging." + (screenshotWarningCount > 0 ? ` ${screenshotWarningCount} item tanpa gambar di halaman bukti \u2014 peringatan saja, poin tetap dihitung.` : "") + (cannotVerifyCount > 0 ? ` ${cannotVerifyCount} item dikeluarkan dari preview karena gambarnya tidak bisa diverifikasi.` : ""),
     items,
     distinct_codes: distinctCodes,
     counted_points_nominal: countedNominal,
@@ -12934,7 +12937,8 @@ function previewSubmission(claims, dossierBuf, context) {
       pages_with_image: images.pageHasImage.map((has, i) => has ? i + 1 : -1).filter((n) => n > 0),
       page_count: images.pageCount
     },
-    cannot_verify_count: cannotVerifyCount
+    cannot_verify_count: cannotVerifyCount,
+    screenshot_warning_count: screenshotWarningCount
   };
 }
 
@@ -13510,16 +13514,12 @@ async function processSubmitJob(ctx, job) {
     const claimRowIds = [];
     for (const c of claims.claims) {
       await sleep(350);
-      let v = judgeClaim({ item_code: c.item_code, evidence_page: c.evidence_page, ref_id: c.ref_id, pages: validation.dossierPages, seed_domain: claims.seed_domain });
-      let scoreReason;
-      if (v.verdict === "DIHITUNG" && imageMap.parseOk && !imageMap.pageHasImage[c.evidence_page - 1]) {
-        v = { verdict: "TIDAK VALID", reason: NO_IMAGE_REASON(c.evidence_page) };
-        scoreReason = v.reason;
-      }
-      verdicts.push({ item_code: c.item_code, evidence_page: c.evidence_page, ref_id: c.ref_id, verdict: v.verdict, reason: v.reason, score_reason: scoreReason });
+      const v = judgeClaim({ item_code: c.item_code, evidence_page: c.evidence_page, ref_id: c.ref_id, pages: validation.dossierPages, seed_domain: claims.seed_domain });
+      const imageWarning = v.verdict === "DIHITUNG" && imageMap.parseOk && !imageMap.pageHasImage[c.evidence_page - 1] ? NO_IMAGE_WARNING(c.evidence_page) : undefined;
+      verdicts.push({ item_code: c.item_code, evidence_page: c.evidence_page, ref_id: c.ref_id, verdict: v.verdict, reason: v.reason, warning: imageWarning });
       const claimId = newId();
       claimRowIds.push(claimId);
-      ctx.db.query("INSERT INTO claims (id, submission_id, item_code, evidence_page, ref_id, verdict, verdict_reason, points_awarded, score_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(claimId, submissionId, c.item_code, c.evidence_page, c.ref_id ?? null, v.verdict, v.reason, 0, "");
+      ctx.db.query("INSERT INTO claims (id, submission_id, item_code, evidence_page, ref_id, verdict, verdict_reason, points_awarded, score_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(claimId, submissionId, c.item_code, c.evidence_page, c.ref_id ?? null, v.verdict, v.reason, 0, imageWarning ?? "");
       ctx.db.query("INSERT INTO verdict_events (id, claim_id, from_state, to_state, actor, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(newId(), claimId, "PENDING", v.verdict, "ai_judge", v.reason, nowIso());
     }
     const hasClusterClaim = claims.claims.some((c) => REGISTRY[c.item_code]?.group === "cluster");
@@ -13537,7 +13537,7 @@ async function processSubmitJob(ctx, job) {
     }
     const submissionIndex = teamSubmissionCount(ctx, teamId);
     const result = scoreSubmission({
-      claims: verdicts.map((v) => ({ item_code: v.item_code, verdict: v.verdict, score_reason: v.score_reason })),
+      claims: verdicts.map((v) => ({ item_code: v.item_code, verdict: v.verdict })),
       isFirstReporter,
       clusterIndex,
       submissionIndex,
@@ -13547,7 +13547,7 @@ async function processSubmitJob(ctx, job) {
     });
     for (let i = 0;i < result.trace.length; i++) {
       const t = result.trace[i];
-      ctx.db.query("UPDATE claims SET verdict = ?, verdict_reason = ?, points_awarded = ?, score_reason = ? WHERE id = ?").run(t.verdict_out, t.reason, t.counted_points, t.reason, claimRowIds[i]);
+      ctx.db.query("UPDATE claims SET verdict = ?, verdict_reason = ?, points_awarded = ?, score_reason = ? WHERE id = ?").run(t.verdict_out, t.reason, t.counted_points, verdicts[i].warning ?? t.reason, claimRowIds[i]);
     }
     ctx.db.query("UPDATE submissions SET status = 'SCORED', cluster_id = ?, provisional_points = ?, final_points = ?, score_trace_json = ? WHERE id = ?").run(clusterId, result.final, result.final, JSON.stringify(result), submissionId);
     ctx.db.query("UPDATE queue_jobs SET status = 'DONE', updated_at = ? WHERE id = ?").run(nowIso(), String(job.id));
@@ -14487,7 +14487,7 @@ ${trace.trace?.map((t) => `${t.item_code}: ${t.verdict_in} -> ${t.verdict_out}, 
   ctx.db.query("INSERT INTO verdict_events (id, claim_id, from_state, to_state, actor, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(newId(), claimId, from, body.verdict, "auditor", body.reason, nowIso());
   const subId = String(claim.submission_id);
   const sub = ctx.db.query("SELECT * FROM submissions WHERE id = ?").get(subId);
-  const claimRows = ctx.db.query("SELECT id, item_code, verdict FROM claims WHERE submission_id = ? ORDER BY rowid").all(subId);
+  const claimRows = ctx.db.query("SELECT id, item_code, verdict, score_reason FROM claims WHERE submission_id = ? ORDER BY rowid").all(subId);
   const result = scoreSubmission({
     claims: claimRows.map((c) => ({ item_code: c.item_code, verdict: c.verdict })),
     isFirstReporter: true,
@@ -14499,7 +14499,9 @@ ${trace.trace?.map((t) => `${t.item_code}: ${t.verdict_in} -> ${t.verdict_out}, 
   });
   for (let i = 0;i < result.trace.length; i++) {
     const t = result.trace[i];
-    ctx.db.query("UPDATE claims SET verdict = ?, points_awarded = ?, score_reason = ? WHERE id = ?").run(t.verdict_out, t.counted_points, t.reason, claimRows[i].id);
+    const prev = String(claimRows[i].score_reason ?? "");
+    const scoreReason = prev.startsWith(`${SCREENSHOT_WARNING_CODE}:`) ? prev : t.reason;
+    ctx.db.query("UPDATE claims SET verdict = ?, points_awarded = ?, score_reason = ? WHERE id = ?").run(t.verdict_out, t.counted_points, scoreReason, claimRows[i].id);
   }
   ctx.db.query("UPDATE submissions SET provisional_points = ?, final_points = ?, score_trace_json = ? WHERE id = ?").run(result.final, result.final, JSON.stringify(result), subId);
   audit(ctx, "auditor", "audit.decide", "claim", claimId, { from, to: body.verdict, rescore: result.final });

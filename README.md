@@ -27,10 +27,10 @@ Built 2026-12-06 (Phase 1 + Phase 2 of the design doc in
 - **Machine:** InstaBox `dailystand-test` (`m_agre4ddp6cqdm52nz7ligzjs6q`), agent-browser, 4 vCPU / 8 GiB
   (recreated 2026-12-07 ~08:10 WIB — the previous machine
   `m_agrd7dvj6auhaci2tzmh7xogfa` was deleted with its DB; this is a fresh
-  host with a fresh DB, redeployed from repo head d7d3b7f9. Sim PID 5425,
-  MCP PID 5515. Window closed live on first start — the sim no longer
-  accepts submissions, see change record #7 in
-  `adoption-baseline-2026-12-06.md`.)
+  host with a fresh DB, redeployed from repo head 3fafb504 with change #9
+  (image check warning-only). Sim PID 16331, MCP PID 5515. Window closed
+  live on first start — the sim no longer accepts submissions, see change
+  record #7 in `adoption-baseline-2026-12-06.md`.)
 - **On the machine:** `/data/home/imphnen-sim/sim-bundle.mjs` (single-file Bun bundle of `src/`)
   and `/data/home/imphnen-sim/mcp-bundle.mjs` (MCP server, `src/mcp.ts`),
   both running via nohup — main server on port 3000, MCP server on port

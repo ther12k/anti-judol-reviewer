@@ -192,8 +192,14 @@ describe("preview", () => {
     expect(p.items.map((i) => i.status)).toEqual(["counted", "counted"]);
     expect(p.items.map((i) => i.preview_points)).toEqual([1, 1]);
     expect(p.image_check.pages_with_image).toEqual([2, 3]);
+    expect(p.items.flatMap((i) => i.warnings)).toEqual([]);
+    expect(p.screenshot_warning_count).toBe(0);
   });
-  test("preview zeroes text-only pages with a reason", () => {
+  test("preview warns on text-only pages but still counts them", () => {
+    // Change #9 (2026-12-07): the image finding is a warning that costs
+    // nothing — the portal does not uniformly enforce it (organizer example
+    // passed 10/10 with zero images; fixed v15 scored 13 with imageless
+    // page 7). Points stay; each item carries a screenshot_missing warning.
     const textPdf = buildDossierPdf(
       [
         { title: "Cover", body: "cover" },
@@ -203,9 +209,16 @@ describe("preview", () => {
       "test",
     );
     const p = previewSubmission(claimsDoc, textPdf, previewContext(ctx, "ther12k", claimsDoc));
-    expect(p.preview_score).toBe(0);
-    expect(p.items.map((i) => i.status)).toEqual(["no-image", "no-image"]);
-    expect(p.items[0].reason).toMatch(/tidak memuat gambar/);
+    expect(p.preview_score).toBe(2);
+    expect(p.items.map((i) => i.status)).toEqual(["counted", "counted"]);
+    expect(p.items.map((i) => i.preview_points)).toEqual([1, 1]);
+    expect(p.screenshot_warning_count).toBe(2);
+    expect(p.items[0].warnings).toHaveLength(1);
+    expect(p.items[0].warnings[0].code).toBe("screenshot_missing");
+    expect(p.items[0].warnings[0].page).toBe(2);
+    expect(p.items[0].warnings[0].message).toMatch(/tidak memuat gambar/);
+    expect(p.items[1].warnings[0].page).toBe(3);
+    expect(p.preview_score_note).toMatch(/peringatan saja/);
   });
   test("preview dedups and drops unknown codes", () => {
     const dup = {
@@ -341,7 +354,10 @@ describe("validate endpoint", () => {
     ).json()) as Record<string, any>;
     expect(me.submissions_used).toBe(0);
   });
-  test("no-image dossier previews 0 with reasons", async () => {
+  test("no-image dossier previews full score with screenshot warnings", async () => {
+    // Change #9 (2026-12-07): warning-only — the old version of this test
+    // expected preview 0 and "no-image" statuses; the portal evidence says
+    // that zeroing was stricter than the portal itself.
     const textPdf = buildDossierPdf(
       [
         { title: "Cover", body: "cover" },
@@ -357,8 +373,13 @@ describe("validate endpoint", () => {
     });
     expect(r.status).toBe(200);
     const body = (await r.json()) as Record<string, any>;
-    expect(body.validation.preview_score).toBe(0);
-    expect(body.validation.items.map((i: any) => i.status)).toEqual(["no-image", "no-image"]);
+    expect(body.queued).toBe(false);
+    expect(body.validation.preview_score).toBe(2);
+    expect(body.validation.items.map((i: any) => i.status)).toEqual(["counted", "counted"]);
+    expect(body.validation.screenshot_warning_count).toBe(2);
+    expect(body.validation.items[0].warnings[0].code).toBe("screenshot_missing");
+    expect(body.validation.items[0].warnings[0].page).toBe(2);
+    expect(body.validation.items[1].warnings[0].page).toBe(3);
   });
   test("validate requires auth", async () => {
     const r = await fetch(`${baseUrl}/api/v1/submissions/validate`, {
@@ -384,4 +405,47 @@ describe("submit receipt", () => {
     expect(body.validation.preview_score).toBe(2);
     expect(body.validation.items).toHaveLength(2);
   });
+});
+
+describe("worker image warning (E2E)", () => {
+  test("no-image items score their points and carry the warning after judging", async () => {
+    // Change #9 (2026-12-07): the worker used to downgrade a DIHITUNG claim
+    // to TIDAK VALID when its evidence page had no image. Now the points
+    // stay and the claim row carries a screenshot_missing warning.
+    const claims = { ...validClaims(), seed_domain: "ajrtest-noimg.example" };
+    const textPdf = buildDossierPdf(
+      [
+        { title: "Cover", body: "cover" },
+        { title: "Page 2", body: "Bukti situs aktif" },
+        { title: "Page 3", body: "slot gacor" },
+      ],
+      "test",
+    ).toString("base64");
+    const r = await fetch(`${baseUrl}/api/v1/submissions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${TEST_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ claims, dossier_base64: textPdf }),
+    });
+    expect(r.status).toBe(202);
+    // Poll until the worker scores it (gap 5s + judging latency).
+    let sub: Record<string, any> | null = null;
+    const deadline = Date.now() + 45000;
+    while (Date.now() < deadline) {
+      const list = (await (
+        await fetch(`${baseUrl}/api/v1/submissions`, { headers: { Authorization: `Bearer ${TEST_TOKEN}` } })
+      ).json()) as Record<string, any>;
+      sub = (list.submissions as Record<string, any>[]).find((s) => s.seed_domain === "ajrtest-noimg.example") ?? null;
+      if (sub?.status === "SCORED") break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    expect(sub?.status).toBe("SCORED");
+    expect(sub?.final_points).toBe(2);
+    const detail = (await (
+      await fetch(`${baseUrl}/api/v1/submissions/${sub!.id}`, { headers: { Authorization: `Bearer ${TEST_TOKEN}` } })
+    ).json()) as Record<string, any>;
+    expect(detail.claims.map((c: any) => c.verdict)).toEqual(["DIHITUNG", "DIHITUNG"]);
+    expect(detail.claims.map((c: any) => c.points_awarded)).toEqual([1, 1]);
+    expect(detail.claims[0].score_reason).toMatch(/^screenshot_missing:/);
+    expect(detail.claims[1].score_reason).toMatch(/^screenshot_missing:/);
+  }, 60000);
 });

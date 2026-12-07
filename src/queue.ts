@@ -15,7 +15,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { extractPdfPages, pageImageMap } from "./pdf.ts";
-import { deriveClusterId, NO_IMAGE_REASON } from "./validate.ts";
+import { deriveClusterId, NO_IMAGE_WARNING } from "./validate.ts";
 import { buildDossierPdf } from "./pdfgen.ts";
 import { judgeClaim } from "./judge.ts";
 import { scoreSubmission, type Verdict } from "./scoring.ts";
@@ -377,29 +377,33 @@ export async function processSubmitJob(ctx: Ctx, job: Record<string, unknown>) {
 
     // Judging (staged, with simulated latency so the queue/dashboard behave live).
     ctx.db.query("UPDATE submissions SET status = 'JUDGING' WHERE id = ?").run(submissionId);
-    // Pre-submit checker, image rule (portal): a DIHITUNG claim whose evidence
-    // page has no image scores 0. If the PDF cannot be scanned at all, fail
-    // open (keep the judge's verdict) and audit it.
+    // Pre-submit checker, image rule (portal, WARNING-ONLY since change #9,
+    // 2026-12-07): a DIHITUNG claim whose evidence page has no image keeps
+    // its points and carries a screenshot_missing warning on the claim row
+    // (score_reason). The portal does not uniformly enforce the image rule
+    // (organizer example 10/10 with zero images; fixed v15 scored 13 with
+    // imageless page 7) — zeroing here made AJR stricter than the portal.
+    // If the PDF cannot be scanned at all, fail open (keep the judge's
+    // verdict) and audit it.
     const imageMap = pageImageMap(dossierBuf);
     if (!imageMap.parseOk) {
       audit(ctx, "system", "imagecheck.unavailable", "submission", submissionId, { seed: claims.seed_domain });
     }
-    const verdicts: { item_code: string; evidence_page: number; ref_id?: string; verdict: Verdict; reason: string; score_reason?: string }[] = [];
+    const verdicts: { item_code: string; evidence_page: number; ref_id?: string; verdict: Verdict; reason: string; warning?: string }[] = [];
     const claimRowIds: string[] = [];
     for (const c of claims.claims) {
       await sleep(350);
-      let v = judgeClaim({ item_code: c.item_code, evidence_page: c.evidence_page, ref_id: c.ref_id, pages: validation.dossierPages, seed_domain: claims.seed_domain });
-      let scoreReason: string | undefined;
-      if (v.verdict === "DIHITUNG" && imageMap.parseOk && !imageMap.pageHasImage[c.evidence_page - 1]) {
-        v = { verdict: "TIDAK VALID", reason: NO_IMAGE_REASON(c.evidence_page) };
-        scoreReason = v.reason;
-      }
-      verdicts.push({ item_code: c.item_code, evidence_page: c.evidence_page, ref_id: c.ref_id, verdict: v.verdict, reason: v.reason, score_reason: scoreReason });
+      const v = judgeClaim({ item_code: c.item_code, evidence_page: c.evidence_page, ref_id: c.ref_id, pages: validation.dossierPages, seed_domain: claims.seed_domain });
+      const imageWarning =
+        v.verdict === "DIHITUNG" && imageMap.parseOk && !imageMap.pageHasImage[c.evidence_page - 1]
+          ? NO_IMAGE_WARNING(c.evidence_page)
+          : undefined;
+      verdicts.push({ item_code: c.item_code, evidence_page: c.evidence_page, ref_id: c.ref_id, verdict: v.verdict, reason: v.reason, warning: imageWarning });
       const claimId = newId();
       claimRowIds.push(claimId);
       ctx.db.query(
         "INSERT INTO claims (id, submission_id, item_code, evidence_page, ref_id, verdict, verdict_reason, points_awarded, score_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      ).run(claimId, submissionId, c.item_code, c.evidence_page, c.ref_id ?? null, v.verdict, v.reason, 0, "");
+      ).run(claimId, submissionId, c.item_code, c.evidence_page, c.ref_id ?? null, v.verdict, v.reason, 0, imageWarning ?? "");
       ctx.db.query(
         "INSERT INTO verdict_events (id, claim_id, from_state, to_state, actor, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
       ).run(newId(), claimId, "PENDING", v.verdict, "ai_judge", v.reason, nowIso());
@@ -427,7 +431,7 @@ export async function processSubmitJob(ctx: Ctx, job: Record<string, unknown>) {
     }
     const submissionIndex = teamSubmissionCount(ctx, teamId);
     const result = scoreSubmission({
-      claims: verdicts.map((v) => ({ item_code: v.item_code, verdict: v.verdict, score_reason: v.score_reason })),
+      claims: verdicts.map((v) => ({ item_code: v.item_code, verdict: v.verdict })),
       isFirstReporter,
       clusterIndex,
       submissionIndex,
@@ -437,12 +441,14 @@ export async function processSubmitJob(ctx: Ctx, job: Record<string, unknown>) {
     });
     // Apply the trace per claim ROW (not per item_code): duplicate codes have
     // one trace entry per occurrence, and updating by code would stamp the
-    // last entry onto every row of that code.
+    // last entry onto every row of that code. The screenshot warning (if any)
+    // is kept on the row's score_reason note; otherwise score_reason is the
+    // trace reason.
     for (let i = 0; i < result.trace.length; i++) {
       const t = result.trace[i];
       ctx.db.query(
         "UPDATE claims SET verdict = ?, verdict_reason = ?, points_awarded = ?, score_reason = ? WHERE id = ?",
-      ).run(t.verdict_out, t.reason, t.counted_points, t.reason, claimRowIds[i]);
+      ).run(t.verdict_out, t.reason, t.counted_points, verdicts[i].warning ?? t.reason, claimRowIds[i]);
     }
     ctx.db.query(
       "UPDATE submissions SET status = 'SCORED', cluster_id = ?, provisional_points = ?, final_points = ?, score_trace_json = ? WHERE id = ?",
